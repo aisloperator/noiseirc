@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1f6f8b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="NoiseIRC">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>NoiseIRC</title>
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/app/app.css">
+<script src="/app/app.js" defer></script>
+</head>
+<body>
+<header id="top">
+  <button id="menu-btn" class="icon-btn" aria-label="Menu">☰</button>
+  <nav id="tabs" role="tablist"></nav>
+  <span id="conn" title="Connection to the NoiseIRC server"></span>
+</header>
+<div id="topic" hidden></div>
+<main id="messages" aria-live="polite"></main>
+<form id="entry" autocomplete="off">
+  <button type="button" id="nick-btn" title="Change nickname"></button>
+  <input id="input" enterkeyhint="send" autocapitalize="sentences" autocorrect="on" spellcheck="true" placeholder="Message">
+  <button id="send-btn" class="icon-btn" aria-label="Send">➤</button>
+</form>
+<div id="overlay" hidden><div id="panel"></div></div>
+</body>
+</html>

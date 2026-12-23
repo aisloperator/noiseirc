@@ -1,0 +1,484 @@
+//! The single SQLite database holding all persistent server state, and its schema migrations.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::now_ms;
+
+/// Schema migrations.  Entry `i` upgrades a database from `user_version` `i` to `i + 1`.
+/// Never edit an entry once released; append a new one instead.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE users (
+    id            INTEGER PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    is_admin      INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+CREATE TABLE sessions (
+    token_hash   TEXT PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL
+);
+CREATE TABLE networks (
+    id        INTEGER PRIMARY KEY,
+    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name      TEXT NOT NULL,
+    nick      TEXT NOT NULL,
+    username  TEXT NOT NULL,
+    realname  TEXT NOT NULL,
+    password  TEXT NOT NULL DEFAULT '',
+    connected INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE servers (
+    id         INTEGER PRIMARY KEY,
+    network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+    host       TEXT NOT NULL,
+    port       INTEGER NOT NULL,
+    tls        INTEGER NOT NULL DEFAULT 1,
+    position   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE channels (
+    id         INTEGER PRIMARY KEY,
+    network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL COLLATE NOCASE,
+    key        TEXT NOT NULL DEFAULT '',
+    UNIQUE (network_id, name)
+);
+CREATE TABLE queries (
+    id         INTEGER PRIMARY KEY,
+    network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+    nick       TEXT NOT NULL COLLATE NOCASE,
+    UNIQUE (network_id, nick)
+);
+"#];
+
+/// Sessions unused for this long are deleted at startup.
+const SESSION_MAX_IDLE_MS: i64 = 180 * 24 * 3600 * 1000;
+
+pub fn open(path: &Path) -> crate::Result<Connection> {
+    let mut c = Connection::open(path)?;
+    // The default rollback journal keeps the database a single file when the server is not running.
+    c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    migrate(&mut c)?;
+    Ok(c)
+}
+
+fn migrate(c: &mut Connection) -> crate::Result<()> {
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let latest = MIGRATIONS.len() as i64;
+    if version > latest {
+        return Err(format!(
+            "database schema version {version} is newer than this server supports ({latest})"
+        )
+        .into());
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        let tx = c.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as i64 + 1)?;
+        tx.commit()?;
+        if version > 0 {
+            crate::log!("migrated database schema to version {}", i + 1);
+        }
+    }
+    Ok(())
+}
+
+/// Shared handle to the database.  Queries run on tokio's blocking thread pool.
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
+
+impl Db {
+    pub fn new(c: Connection) -> Db {
+        Db(Arc::new(Mutex::new(c)))
+    }
+
+    pub async fn call<F, R>(&self, f: F) -> crate::Result<R>
+    where
+        F: FnOnce(&mut Connection) -> rusqlite::Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let conn = self.0.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut g)
+        })
+        .await?;
+        Ok(r?)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings
+
+pub fn get_setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+        .optional()
+}
+
+pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Users and sessions
+
+#[derive(Serialize, Clone, Debug)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    pub is_admin: bool,
+}
+
+fn row_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
+    Ok(User { id: r.get(0)?, username: r.get(1)?, is_admin: r.get(2)? })
+}
+
+pub fn user_count(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+}
+
+pub fn admin_count(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COUNT(*) FROM users WHERE is_admin", [], |r| r.get(0))
+}
+
+pub fn list_users(c: &Connection) -> rusqlite::Result<Vec<User>> {
+    let mut st = c.prepare("SELECT id, username, is_admin FROM users ORDER BY username")?;
+    st.query_map([], row_user)?.collect()
+}
+
+pub fn get_user(c: &Connection, id: i64) -> rusqlite::Result<Option<User>> {
+    c.query_row("SELECT id, username, is_admin FROM users WHERE id = ?1", [id], row_user)
+        .optional()
+}
+
+/// Returns the user and stored password hash for a username.
+pub fn user_login(c: &Connection, username: &str) -> rusqlite::Result<Option<(User, String)>> {
+    c.query_row(
+        "SELECT id, username, is_admin, password_hash FROM users WHERE username = ?1",
+        [username],
+        |r| Ok((row_user(r)?, r.get(3)?)),
+    )
+    .optional()
+}
+
+pub fn password_hash(c: &Connection, user_id: i64) -> rusqlite::Result<Option<String>> {
+    c.query_row("SELECT password_hash FROM users WHERE id = ?1", [user_id], |r| r.get(0))
+        .optional()
+}
+
+pub fn create_user(
+    c: &Connection,
+    username: &str,
+    password_hash: &str,
+    is_admin: bool,
+) -> rusqlite::Result<i64> {
+    c.execute(
+        "INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![username, password_hash, is_admin, now_ms()],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+pub fn update_user(
+    c: &Connection,
+    id: i64,
+    username: Option<&str>,
+    password_hash: Option<&str>,
+    is_admin: Option<bool>,
+) -> rusqlite::Result<()> {
+    if let Some(u) = username {
+        c.execute("UPDATE users SET username = ?1 WHERE id = ?2", params![u, id])?;
+    }
+    if let Some(h) = password_hash {
+        c.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![h, id])?;
+    }
+    if let Some(a) = is_admin {
+        c.execute("UPDATE users SET is_admin = ?1 WHERE id = ?2", params![a, id])?;
+    }
+    Ok(())
+}
+
+pub fn delete_user(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    Ok(c.execute("DELETE FROM users WHERE id = ?1", [id])? > 0)
+}
+
+pub fn create_session(c: &Connection, token_hash: &str, user_id: i64) -> rusqlite::Result<()> {
+    let now = now_ms();
+    c.execute(
+        "INSERT INTO sessions (token_hash, user_id, created_at, last_used_at) VALUES (?1, ?2, ?3, ?3)",
+        params![token_hash, user_id, now],
+    )?;
+    Ok(())
+}
+
+/// Looks up a session's user, and records that the session was used.
+pub fn session_user(c: &Connection, token_hash: &str) -> rusqlite::Result<Option<User>> {
+    let user = c
+        .query_row(
+            "SELECT u.id, u.username, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1",
+            [token_hash],
+            row_user,
+        )
+        .optional()?;
+    if user.is_some() {
+        // Only write when the timestamp is stale, to avoid a disk write on every request.
+        c.execute(
+            "UPDATE sessions SET last_used_at = ?1 WHERE token_hash = ?2 AND last_used_at < ?1 - 3600000",
+            params![now_ms(), token_hash],
+        )?;
+    }
+    Ok(user)
+}
+
+pub fn delete_session(c: &Connection, token_hash: &str) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+    Ok(())
+}
+
+/// Deletes a user's sessions, except optionally one to keep.
+pub fn delete_user_sessions(c: &Connection, user_id: i64, keep: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2",
+        params![user_id, keep],
+    )?;
+    Ok(())
+}
+
+pub fn prune_sessions(c: &Connection) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM sessions WHERE last_used_at < ?1",
+        [now_ms() - SESSION_MAX_IDLE_MS],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Networks and servers
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Server {
+    #[serde(default)]
+    pub id: i64,
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub tls: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Network {
+    pub id: i64,
+    #[serde(skip)]
+    pub user_id: i64,
+    pub name: String,
+    pub nick: String,
+    pub username: String,
+    pub realname: String,
+    /// The IRC server password, stored so the bouncer can reconnect.  Never sent to the app.
+    #[serde(skip)]
+    pub password: String,
+    pub has_password: bool,
+    /// Whether the user wants this network connected (it is reconnected at server startup).
+    pub connected: bool,
+    pub servers: Vec<Server>,
+}
+
+/// A network as created or edited by the app.
+#[derive(Deserialize, Clone, Debug)]
+pub struct NetworkInput {
+    pub name: String,
+    pub nick: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub realname: String,
+    /// `None` keeps the current password; `Some("")` clears it.
+    #[serde(default)]
+    pub password: Option<String>,
+    pub servers: Vec<Server>,
+}
+
+fn load_servers(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<Server>> {
+    let mut st = c.prepare(
+        "SELECT id, host, port, tls FROM servers WHERE network_id = ?1 ORDER BY position, id",
+    )?;
+    st.query_map([network_id], |r| {
+        Ok(Server { id: r.get(0)?, host: r.get(1)?, port: r.get(2)?, tls: r.get(3)? })
+    })?
+    .collect()
+}
+
+const NETWORK_COLS: &str = "id, user_id, name, nick, username, realname, password, connected";
+
+fn row_network(r: &rusqlite::Row) -> rusqlite::Result<Network> {
+    let password: String = r.get(6)?;
+    Ok(Network {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        name: r.get(2)?,
+        nick: r.get(3)?,
+        username: r.get(4)?,
+        realname: r.get(5)?,
+        has_password: !password.is_empty(),
+        password,
+        connected: r.get(7)?,
+        servers: Vec::new(),
+    })
+}
+
+pub fn list_networks(c: &Connection, user_id: i64) -> rusqlite::Result<Vec<Network>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {NETWORK_COLS} FROM networks WHERE user_id = ?1 ORDER BY id"
+    ))?;
+    let mut nets: Vec<Network> = st.query_map([user_id], row_network)?.collect::<Result<_, _>>()?;
+    for n in &mut nets {
+        n.servers = load_servers(c, n.id)?;
+    }
+    Ok(nets)
+}
+
+pub fn get_network(c: &Connection, id: i64) -> rusqlite::Result<Option<Network>> {
+    let net = c
+        .query_row(
+            &format!("SELECT {NETWORK_COLS} FROM networks WHERE id = ?1"),
+            [id],
+            row_network,
+        )
+        .optional()?;
+    match net {
+        Some(mut n) => {
+            n.servers = load_servers(c, n.id)?;
+            Ok(Some(n))
+        }
+        None => Ok(None),
+    }
+}
+
+fn replace_servers(c: &Connection, network_id: i64, servers: &[Server]) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM servers WHERE network_id = ?1", [network_id])?;
+    for (i, s) in servers.iter().enumerate() {
+        c.execute(
+            "INSERT INTO servers (network_id, host, port, tls, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![network_id, s.host, s.port, s.tls, i as i64],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn create_network(c: &mut Connection, user_id: i64, n: &NetworkInput) -> rusqlite::Result<i64> {
+    let tx = c.transaction()?;
+    tx.execute(
+        "INSERT INTO networks (user_id, name, nick, username, realname, password)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            user_id,
+            n.name,
+            n.nick,
+            n.username,
+            n.realname,
+            n.password.as_deref().unwrap_or("")
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    replace_servers(&tx, id, &n.servers)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn update_network(c: &mut Connection, id: i64, n: &NetworkInput) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    tx.execute(
+        "UPDATE networks SET name = ?1, nick = ?2, username = ?3, realname = ?4 WHERE id = ?5",
+        params![n.name, n.nick, n.username, n.realname, id],
+    )?;
+    if let Some(pw) = &n.password {
+        tx.execute("UPDATE networks SET password = ?1 WHERE id = ?2", params![pw, id])?;
+    }
+    replace_servers(&tx, id, &n.servers)?;
+    tx.commit()
+}
+
+pub fn delete_network(c: &Connection, id: i64) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM networks WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub fn set_network_connected(c: &Connection, id: i64, connected: bool) -> rusqlite::Result<()> {
+    c.execute("UPDATE networks SET connected = ?1 WHERE id = ?2", params![connected, id])?;
+    Ok(())
+}
+
+/// All networks that should be connected, as `(user_id, network_id)`.
+pub fn connected_networks(c: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut st = c.prepare("SELECT user_id, id FROM networks WHERE connected ORDER BY id")?;
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Joined channels and open private chats
+
+/// Channels to join on connect, as `(name, key)`.
+pub fn list_channels(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT name, key FROM channels WHERE network_id = ?1 ORDER BY id")?;
+    st.query_map([network_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+/// Adds a channel; an existing one keeps its key unless a new non-empty key is given.
+pub fn add_channel(c: &Connection, network_id: i64, name: &str, key: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO channels (network_id, name, key) VALUES (?1, ?2, ?3)
+         ON CONFLICT (network_id, name) DO UPDATE SET
+           key = CASE WHEN excluded.key <> '' THEN excluded.key ELSE key END",
+        params![network_id, name, key],
+    )?;
+    Ok(())
+}
+
+pub fn remove_channel(c: &Connection, network_id: i64, name: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM channels WHERE network_id = ?1 AND name = ?2",
+        params![network_id, name],
+    )?;
+    Ok(())
+}
+
+pub fn list_queries(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<String>> {
+    let mut st = c.prepare("SELECT nick FROM queries WHERE network_id = ?1 ORDER BY id")?;
+    st.query_map([network_id], |r| r.get(0))?.collect()
+}
+
+pub fn add_query(c: &Connection, network_id: i64, nick: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO queries (network_id, nick) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+        params![network_id, nick],
+    )?;
+    Ok(())
+}
+
+pub fn remove_query(c: &Connection, network_id: i64, nick: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM queries WHERE network_id = ?1 AND nick = ?2",
+        params![network_id, nick],
+    )?;
+    Ok(())
+}
