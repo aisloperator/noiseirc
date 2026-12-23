@@ -24,6 +24,18 @@ cargo build --release
 
 The binary is `target/release/noiseirc`.  SQLite is compiled in, so there is no runtime dependency on a system SQLite or anything else.
 
+### 64-bit ARM (AWS EC2 Graviton)
+
+To cross-compile on x86_64 Debian:
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+sudo apt install gcc-aarch64-linux-gnu
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+The binary is `target/aarch64-unknown-linux-gnu/release/noiseirc`.  `.cargo/config.toml` sets the cross linker.  The binary needs glibc 2.34 or later, so it runs on Amazon Linux 2023, Ubuntu 22.04 and later, and Debian 12 and later.
+
 Crate dependencies: `tokio`, `rustls` + `tokio-rustls` (with the *ring* crypto backend, which also provides password hashing and randomness), `webpki-roots` (CA certificates for connecting to IRC servers over TLS), `rusqlite` (bundled SQLite), `serde` + `serde_json`, and `libc` (only for turning off echo at the password prompt).  HTTP, WebSocket and IRC are implemented in this crate.
 
 ## Installing on a server

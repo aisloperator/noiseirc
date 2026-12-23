@@ -1,0 +1,4 @@
+# Cross-compiling for 64-bit ARM Linux (such as AWS EC2 Graviton) from x86_64 Debian.
+# Needs: rustup target add aarch64-unknown-linux-gnu; apt install gcc-aarch64-linux-gnu
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
