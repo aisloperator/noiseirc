@@ -9,12 +9,12 @@ Portions Copyright.  No license is given.
 ## What it is
 
 - **One Rust binary** (`noiseirc`) that:
-  - serves HTTPS on port 443 (TLS only, nothing else is listened on);
+  - serves HTTPS on port 443 (TLS only, nothing else is listened on), and gets and renews its own certificate from Let's Encrypt;
   - serves a greeting page at `/`, with a button to launch the app and instructions for adding it to a phone's home screen;
   - serves the app itself at `/app`: static files compiled into the binary, with a service worker so it opens offline;
   - offers a JSON API under `/api/`, authenticated to the user;
   - keeps each user's IRC networks connected while the app is closed, holding events the app hasn't received yet in RAM (bounded), and replays them when the app comes back.
-- **One SQLite file** holds all persistent state: users (with administrators), sessions, IRC networks and their servers, which networks are connected, joined channels, and open private chats.  No message logs or analytics are stored.  The schema is migrated automatically at startup.
+- **One SQLite file** holds all persistent state: users (with administrators), sessions, IRC networks and their servers, which networks are connected, joined channels, open private chats, and the TLS certificate with its private key.  No message logs or analytics are stored.  The schema is migrated automatically at startup.
 
 ## Building
 
@@ -36,22 +36,32 @@ cargo build --release --target aarch64-unknown-linux-gnu
 
 The binary is `target/aarch64-unknown-linux-gnu/release/noiseirc`.  `.cargo/config.toml` sets the cross linker.  The binary needs glibc 2.34 or later, so it runs on Amazon Linux 2023, Ubuntu 22.04 and later, and Debian 12 and later.
 
-Crate dependencies: `tokio`, `rustls` + `tokio-rustls` (with the *ring* crypto backend, which also provides password hashing and randomness), `webpki-roots` (CA certificates for connecting to IRC servers over TLS), `rusqlite` (bundled SQLite), `serde` + `serde_json`, and `libc` (only for turning off echo at the password prompt).  HTTP, WebSocket and IRC are implemented in this crate.
+Crate dependencies: `tokio`, `rustls` + `tokio-rustls` (with the *ring* crypto backend, which also provides password hashing and randomness), `webpki-roots` (CA certificates for connecting to IRC servers and Let's Encrypt over TLS), `rusqlite` (bundled SQLite), `serde` + `serde_json`, and `libc` (only for turning off echo at the password prompt).  HTTP, WebSocket, IRC and ACME (the Let's Encrypt protocol) are implemented in this crate.
 
 ## Installing on a server
 
 1. Copy the `noiseirc` binary to the server, for example `/opt/noiseirc/noiseirc`.
-2. Get a TLS certificate for the server's domain name, for example with Let's Encrypt (`certbot certonly --standalone -d chat.example.com`).
+2. Point the server's domain name at it in DNS, and let the Internet connect to its port 443 (on AWS, in the security group).  A public IP address also works, without a domain name.
 3. Create the database, the first administrator and the certificate settings:
 
    ```sh
    /opt/noiseirc/noiseirc --config
    ```
 
-   This prompts for an administrator username and password, and the paths of the certificate chain and private key PEM files (such as `/etc/letsencrypt/live/chat.example.com/fullchain.pem` and `privkey.pem`).  Run it again at any time to reset an administrator's password or change the certificate paths.
-4. Run the server: `/opt/noiseirc/noiseirc`.
+   This prompts for an administrator username and password, and the server's domain name or public IP address (or several, separated by commas), and asks you to agree to Let's Encrypt's Subscriber Agreement.  Run it again at any time to reset an administrator's password or change the names; restart the server after changing names.
+4. Run the server: `/opt/noiseirc/noiseirc`.  It logs `got a TLS certificate` when HTTPS is ready, usually within a minute.
 
 The database is `noiseirc.sqlite` in the same directory as the executable.  If it isn't there (or, for `--config`, if that directory isn't writable), the user's data directory is used: `$XDG_DATA_HOME/noiseirc/` or `~/.local/share/noiseirc/` on Linux, `~/Library/Application Support/noiseirc/` on macOS, `%APPDATA%\noiseirc\` on Windows.  `--db PATH` overrides both.
+
+### HTTPS certificate
+
+The server requests its certificate from [Let's Encrypt](https://letsencrypt.org/) when it first starts, and renews it without a restart: with a third of its lifetime left, or half for lifetimes under ten days.  Certificates that include an IP address last only about six days, because that is all Let's Encrypt offers for them.
+
+Let's Encrypt checks each name by connecting to it on port 443 (the TLS-ALPN-01 challenge), so port 80 is not used.  Every configured name and address must therefore reach this server directly, not through a proxy that handles TLS itself.  If a request fails, the reason is logged, and the server retries after 1, 10 and 100 minutes, and then every 12 hours.  Restarting the server retries at once.
+
+To try things out without using up Let's Encrypt's rate limits, use its staging server, whose certificates browsers don't trust: `--acme-directory https://acme-staging-v02.api.letsencrypt.org/directory`.
+
+To use certificate files from elsewhere instead, pass `--cert` and `--key`, and restart the server when they are renewed.  File paths configured with earlier versions keep working until a domain name or IP address is configured.
 
 ### systemd
 
@@ -72,12 +82,13 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-The `noiseirc` user needs read access to the certificate files, and write access to the database file and its directory (SQLite writes a temporary journal file next to it).  Restart the service after the certificate is renewed.
+The `noiseirc` user must own the database file and be able to write to its directory (SQLite writes a temporary journal file next to it).  The database holds private keys and passwords, so the server removes other users' access to it.
 
 ## Command line
 
 ```
-noiseirc [--db PATH] [--cert PEM] [--key PEM] [--listen ADDR]
+noiseirc [--db PATH] [--listen ADDR] [--cert PEM --key PEM]
+         [--acme-directory URL] [--acme-ca PEM]
 noiseirc --config [--db PATH]
 ```
 
@@ -108,6 +119,7 @@ The HTTP API (all except login take `Authorization: Bearer <token>`):
 
 ## Development
 
-- `cargo test` runs the unit tests.
+- `cargo test` runs the unit tests.  `cargo test -- --ignored` also checks request signing against Let's Encrypt's staging server (without creating an account).
+- `--acme-directory` and `--acme-ca` point the server at a local ACME test server.
 - The web app is plain HTML, CSS and JavaScript in `web/`, with no build step; it is compiled into the binary with `include_bytes!`, so rebuild after changing it.
 - `tools/make-icons.py` regenerates the app icons using only the Python standard library.

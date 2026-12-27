@@ -1,10 +1,12 @@
 //! NoiseIRC: a mobile-first IRC web app plus the IRC bouncer server that backs it.
 
+mod acme;
 mod api;
 mod auth;
 mod bouncer;
 mod config;
 mod db;
+mod der;
 mod http;
 mod irc;
 mod server;
@@ -32,9 +34,13 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`, without pulling in a date crate.
 pub fn now_rfc3339() -> String {
-    let secs = now_ms() / 1000;
+    rfc3339(now_ms())
+}
+
+/// A UTC time as `YYYY-MM-DDTHH:MM:SSZ`, without pulling in a date crate.
+pub fn rfc3339(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // Civil-from-days (Howard Hinnant's algorithm).
     let z = days + 719_468;
@@ -61,17 +67,25 @@ struct Args {
     listen: Option<String>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
+    acme_directory: Option<String>,
+    acme_ca: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
 Usage: noiseirc [OPTIONS]
 
   -c, --config         Create or update the database interactively (first
-                       administrator account, TLS certificate paths), then exit
+                       administrator account, domain name), then exit
       --db PATH        SQLite database file (default: noiseirc.sqlite next to
                        the executable, else in the user data directory)
-      --cert PATH      TLS certificate chain PEM file (overrides the database)
-      --key PATH       TLS private key PEM file (overrides the database)
+      --cert PATH      TLS certificate chain PEM file, instead of using
+                       Let's Encrypt
+      --key PATH       TLS private key PEM file, to go with --cert
+      --acme-directory URL
+                       Get the certificate from this ACME server, instead of
+                       Let's Encrypt's production server
+      --acme-ca PATH   PEM file of CA certificates to trust for the ACME server
+                       itself (for testing)
       --listen ADDR    Address to listen on (default: [::]:443)
   -h, --help           Show this help
   -V, --version        Show the version
@@ -96,6 +110,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--db" => args.db = Some(value("--db")?.into()),
             "--cert" => args.cert = Some(value("--cert")?.into()),
             "--key" => args.key = Some(value("--key")?.into()),
+            "--acme-directory" => args.acme_directory = Some(value("--acme-directory")?),
+            "--acme-ca" => args.acme_ca = Some(value("--acme-ca")?.into()),
             "--listen" => args.listen = Some(value("--listen")?),
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -142,19 +158,29 @@ fn run(args: Args) -> Result<()> {
         )
         .into());
     }
-    let cert = args
-        .cert
-        .or(db::get_setting(&conn, "tls_cert")?.map(PathBuf::from))
-        .ok_or("no TLS certificate configured; run `noiseirc --config` or pass --cert")?;
-    let key = args
-        .key
-        .or(db::get_setting(&conn, "tls_key")?.map(PathBuf::from))
-        .ok_or("no TLS private key configured; run `noiseirc --config` or pass --key")?;
-    let tls = tls::server_config(&cert, &key)?;
+    let names = db::get_setting(&conn, "tls_names")?;
+    let (tls, acme) = match names {
+        Some(names) if args.cert.is_none() && args.key.is_none() => {
+            let names = acme::parse_names(&names)?;
+            let directory = args.acme_directory.unwrap_or_else(|| acme::LETS_ENCRYPT.to_string());
+            let manager = acme::Manager::new(&conn, names, directory, args.acme_ca.as_deref())?;
+            (tls::acme_server_config(manager.resolver.clone())?, Some(manager))
+        }
+        _ => {
+            let file = |arg: Option<PathBuf>, setting: &str, option: &str| -> Result<PathBuf> {
+                arg.or(db::get_setting(&conn, setting)?.map(PathBuf::from)).ok_or_else(|| {
+                    format!("no TLS certificate configured; run `noiseirc --config`, or pass {option}").into()
+                })
+            };
+            let cert = file(args.cert, "tls_cert", "--cert")?;
+            let key = file(args.key, "tls_key", "--key")?;
+            (tls::server_config(&cert, &key)?, None)
+        }
+    };
     db::prune_sessions(&conn)?;
     let listen = args.listen.unwrap_or_else(|| "[::]:443".to_string());
 
     log!("noiseirc {} using database {}", env!("CARGO_PKG_VERSION"), db_path.display());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    rt.block_on(server::serve(db::Db::new(conn), tls, listen))
+    rt.block_on(server::serve(db::Db::new(conn), tls, listen, acme))
 }

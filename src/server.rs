@@ -12,7 +12,7 @@ use crate::api::{self, Ctx};
 use crate::bouncer::Bouncer;
 use crate::db::Db;
 use crate::http::{self, ReadError, Response};
-use crate::{log, ws};
+use crate::{acme, log, tls, ws};
 
 const MAX_CONNECTIONS: usize = 4096;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -30,9 +30,22 @@ async fn bind(listen: &str) -> crate::Result<TcpListener> {
     }
 }
 
-pub async fn serve(db: Db, tls: Arc<rustls::ServerConfig>, listen: String) -> crate::Result<()> {
+pub async fn serve(
+    db: Db,
+    tls: Arc<rustls::ServerConfig>,
+    listen: String,
+    acme: Option<acme::Manager>,
+) -> crate::Result<()> {
     let listener = bind(&listen).await?;
     log!("listening on {} (HTTPS)", listener.local_addr()?);
+
+    if let Some(manager) = acme {
+        if listener.local_addr()?.port() != 443 {
+            log!("warning: Let's Encrypt connects to port 443, so that must be forwarded to this port");
+        }
+        // Validation connections wait in the listen queue until the accept loop below starts.
+        tokio::spawn(manager.run(db.clone()));
+    }
 
     let bouncer = Bouncer::new(db.clone());
     bouncer.start_saved().await?;
@@ -75,6 +88,9 @@ pub async fn serve(db: Db, tls: Arc<rustls::ServerConfig>, listen: String) -> cr
             let _permit = permit;
             let _ = tcp.set_nodelay(true);
             if let Ok(Ok(stream)) = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                if stream.get_ref().1.alpn_protocol() == Some(tls::ACME_ALPN) {
+                    return; // The handshake was the whole point.
+                }
                 handle_connection(ctx, stream).await;
             }
         });

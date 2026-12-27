@@ -59,6 +59,21 @@ CREATE TABLE queries (
     nick       TEXT NOT NULL COLLATE NOCASE,
     UNIQUE (network_id, nick)
 );
+"#,
+r#"
+CREATE TABLE acme_accounts (
+    directory TEXT PRIMARY KEY,
+    key       BLOB NOT NULL
+);
+CREATE TABLE certificates (
+    directory  TEXT NOT NULL,
+    names      TEXT NOT NULL,
+    chain      TEXT NOT NULL,
+    key        BLOB NOT NULL,
+    not_before INTEGER NOT NULL,
+    not_after  INTEGER NOT NULL,
+    PRIMARY KEY (directory, names)
+);
 "#];
 
 /// Sessions unused for this long are deleted at startup.
@@ -66,10 +81,31 @@ const SESSION_MAX_IDLE_MS: i64 = 180 * 24 * 3600 * 1000;
 
 pub fn open(path: &Path) -> crate::Result<Connection> {
     let mut c = Connection::open(path)?;
+    keep_private(path);
     // The default rollback journal keeps the database a single file when the server is not running.
     c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     migrate(&mut c)?;
     Ok(c)
+}
+
+/// The database holds private keys and IRC passwords, so take away access by other users.  A new
+/// file is only for its owner; an existing one keeps any access its group was given.
+fn keep_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        let mode = meta.permissions().mode();
+        let allowed = if meta.len() == 0 { 0o700 } else { 0o770 };
+        if mode & 0o777 & !allowed != 0 {
+            let private = std::fs::Permissions::from_mode(mode & allowed);
+            if let Err(e) = std::fs::set_permissions(path, private) {
+                crate::log!("warning: {} is accessible to other users, and that can't be changed: {e}", path.display());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn migrate(c: &mut Connection) -> crate::Result<()> {
@@ -131,6 +167,53 @@ pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<(
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         [key, value],
     )?;
+    Ok(())
+}
+
+pub fn delete_setting(c: &Connection, key: &str) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// TLS certificates from Let's Encrypt, or another ACME server, identified by its directory URL
+
+#[derive(Clone)]
+pub struct Certificate {
+    /// PEM certificate chain.
+    pub chain: String,
+    /// PKCS#8 DER private key.
+    pub key: Vec<u8>,
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+/// The account key for an ACME server, storing `new_key` as the key if there is none yet.
+pub fn acme_account_key(c: &Connection, directory: &str, new_key: &[u8]) -> rusqlite::Result<Vec<u8>> {
+    c.execute(
+        "INSERT INTO acme_accounts (directory, key) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+        params![directory, new_key],
+    )?;
+    c.query_row("SELECT key FROM acme_accounts WHERE directory = ?1", [directory], |r| r.get(0))
+}
+
+pub fn get_certificate(c: &Connection, directory: &str, names: &str) -> rusqlite::Result<Option<Certificate>> {
+    c.query_row(
+        "SELECT chain, key, not_before, not_after FROM certificates WHERE directory = ?1 AND names = ?2",
+        [directory, names],
+        |r| Ok(Certificate { chain: r.get(0)?, key: r.get(1)?, not_before: r.get(2)?, not_after: r.get(3)? }),
+    )
+    .optional()
+}
+
+/// Stores a certificate, replacing the previous one for the same names, and any expired ones.
+pub fn save_certificate(c: &Connection, directory: &str, names: &str, cert: &Certificate) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO certificates (directory, names, chain, key, not_before, not_after)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![directory, names, cert.chain, cert.key, cert.not_before, cert.not_after],
+    )?;
+    c.execute("DELETE FROM certificates WHERE not_after < ?1", [now_ms()])?;
     Ok(())
 }
 

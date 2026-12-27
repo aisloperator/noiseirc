@@ -147,6 +147,82 @@ impl Response {
     }
 }
 
+/// A response received from another server.
+pub struct ClientResponse {
+    pub status: u16,
+    /// Header names are lowercased.
+    headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl ClientResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The `Retry-After` header, if it is given in seconds.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        self.header("retry-after")?.parse().ok().map(std::time::Duration::from_secs)
+    }
+}
+
+/// Reads the response to a request sent with `Connection: close`.
+pub async fn read_response<R: AsyncBufRead + Unpin>(r: &mut R, head_only: bool) -> Result<ClientResponse, ReadError> {
+    let mut budget = MAX_HEAD;
+    let first = read_line(r, &mut budget).await?.ok_or(ReadError::Io)?;
+    let status = first
+        .strip_prefix("HTTP/1.")
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or(ReadError::Bad("malformed status line"))?;
+    let mut headers = Vec::new();
+    loop {
+        let line = read_line(r, &mut budget).await?.ok_or(ReadError::Bad("truncated headers"))?;
+        if line.is_empty() {
+            break;
+        }
+        let (k, v) = line.split_once(':').ok_or(ReadError::Bad("malformed header"))?;
+        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+    }
+    let mut resp = ClientResponse { status, headers, body: Vec::new() };
+    if head_only || status == 204 {
+        return Ok(resp);
+    }
+    if resp.header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        loop {
+            let mut budget = MAX_HEAD;
+            let line = read_line(r, &mut budget).await?.ok_or(ReadError::Bad("truncated body"))?;
+            let size = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size, 16).map_err(|_| ReadError::Bad("bad chunk size"))?;
+            if size == 0 {
+                break; // The connection is not reused, so trailers can be left unread.
+            }
+            read_body(r, &mut resp.body, size).await?;
+            read_line(r, &mut budget).await?;
+        }
+    } else if let Some(len) = resp.header("content-length") {
+        let len = len.parse().map_err(|_| ReadError::Bad("bad Content-Length"))?;
+        read_body(r, &mut resp.body, len).await?;
+    } else {
+        r.take(MAX_BODY as u64 + 1).read_to_end(&mut resp.body).await.map_err(|_| ReadError::Io)?;
+        if resp.body.len() > MAX_BODY {
+            return Err(ReadError::TooLarge);
+        }
+    }
+    Ok(resp)
+}
+
+/// Appends exactly `len` bytes to `body`.
+async fn read_body<R: AsyncBufRead + Unpin>(r: &mut R, body: &mut Vec<u8>, len: usize) -> Result<(), ReadError> {
+    let start = body.len();
+    if len > MAX_BODY - start {
+        return Err(ReadError::TooLarge);
+    }
+    body.resize(start + len, 0);
+    r.read_exact(&mut body[start..]).await.map_err(|_| ReadError::Io)?;
+    Ok(())
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         101 => "Switching Protocols",
@@ -191,4 +267,25 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
         w.write_all(&resp.body).await?;
     }
     w.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn responses() {
+        let mut r = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nRetry-After: 7\r\n\r\n3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n"[..];
+        let resp = read_response(&mut r, false).await.unwrap();
+        assert_eq!((resp.status, &resp.body[..]), (200, &b"abcde"[..]));
+        assert_eq!(resp.retry_after(), Some(std::time::Duration::from_secs(7)));
+
+        let mut r = &b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nhi"[..];
+        assert_eq!(read_response(&mut r, false).await.unwrap().body, b"hi");
+
+        let mut r = &b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n"[..];
+        assert!(matches!(read_response(&mut r, false).await, Err(ReadError::TooLarge)));
+        let mut r = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n"[..];
+        assert!(matches!(read_response(&mut r, false).await, Err(ReadError::TooLarge)));
+    }
 }

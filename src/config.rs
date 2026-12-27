@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::{auth, db};
+use crate::{acme, auth, db};
 
 const DB_FILE: &str = "noiseirc.sqlite";
 
@@ -109,8 +109,47 @@ pub fn valid_username(u: &str) -> bool {
 
 pub const MIN_PASSWORD_LEN: usize = 8;
 
+/// Asks for the server's public names, for its Let's Encrypt certificate.
+fn configure_tls(c: &rusqlite::Connection) -> crate::Result<()> {
+    println!("The server gets and renews its HTTPS certificate from Let's Encrypt automatically.");
+    println!("Give the domain name or public IP address that people will use to reach it.  To use");
+    println!("several, separate them with commas.  All of them must lead to this server's port 443.");
+    let current = db::get_setting(c, "tls_names")?;
+    let files = db::get_setting(c, "tls_cert")?;
+    if let (None, Some(f)) = (&current, &files) {
+        println!("(Now using the certificate file {f}; leave this empty to keep it.)");
+    }
+    let names = loop {
+        match acme::parse_names(&prompt_default("Domain name or IP address", current.as_deref())?) {
+            Ok(n) if n.is_empty() && files.is_none() => println!("A domain name or IP address is needed."),
+            Ok(n) => break n.join(" "),
+            Err(e) => println!("{e}"),
+        }
+    };
+    if names.is_empty() || Some(&names) == current.as_ref() {
+        return Ok(());
+    }
+    println!("Using Let's Encrypt means agreeing to its Subscriber Agreement, which is at");
+    println!("https://letsencrypt.org/repository/");
+    loop {
+        match prompt("Do you agree to it? (yes/no): ")?.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => break,
+            "n" | "no" => {
+                println!("The HTTPS certificate settings were not changed.");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    db::set_setting(c, "tls_names", &names)?;
+    db::delete_setting(c, "tls_cert")?;
+    db::delete_setting(c, "tls_key")?;
+    println!("If the server is running, restart it to use the new names.");
+    Ok(())
+}
+
 /// `noiseirc --config`: create the database if needed, set up an administrator account and the
-/// TLS certificate paths.
+/// names for the TLS certificate.
 pub fn interactive(db_path: Option<PathBuf>) -> crate::Result<()> {
     let path = match db_path {
         Some(p) => p,
@@ -171,21 +210,7 @@ pub fn interactive(db_path: Option<PathBuf>) -> crate::Result<()> {
         }
     }
 
-    // TLS certificate.
-    println!("The server only listens with TLS (HTTPS on port 443).  Give PEM files, such as");
-    println!("Let's Encrypt's fullchain.pem and privkey.pem.");
-    for (key, label) in [("tls_cert", "TLS certificate chain file"), ("tls_key", "TLS private key file")] {
-        let current = db::get_setting(&c, key)?;
-        let v = prompt_default(label, current.as_deref())?;
-        if v.is_empty() {
-            continue;
-        }
-        let abs = std::path::absolute(&v).unwrap_or_else(|_| PathBuf::from(&v));
-        if !abs.is_file() {
-            println!("Warning: {} does not exist (yet).", abs.display());
-        }
-        db::set_setting(&c, key, &abs.to_string_lossy())?;
-    }
+    configure_tls(&c)?;
     println!("Done.  Start the server with: noiseirc{}", {
         if find_existing_db().ok().as_deref() == Some(path.as_path()) {
             String::new()
