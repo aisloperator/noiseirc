@@ -1,0 +1,96 @@
+#!/bin/sh
+# Asks what `noiseirc --config` asks, through debconf.  The postinst saves the
+# answers.  apt can run this before the package is unpacked, and it runs again
+# just before the postinst, when questions already answered aren't shown.
+set -e
+. /usr/share/debconf/confmodule
+
+db=/var/lib/noiseirc/noiseirc.sqlite
+current=
+
+if [ "$1" = reconfigure ] || [ -n "${DEBCONF_RECONFIGURE:-}" ]; then
+    # Start from the server's settings: `noiseirc --config` may have changed them.
+    if [ -e "$db" ]; then
+        current=$(runuser -u noiseirc -- /usr/bin/noiseirc --config-names --db "$db" | sed 's/ /, /g') || current=
+        db_set noiseirc/names "$current"
+    fi
+elif [ -e "$db" ]; then
+    exit 0      # an upgrade of a configured server
+fi
+
+# Shows a question.  Fails if it isn't shown: it was answered already, or
+# debconf isn't interactive.  Then asking again wouldn't help.
+ask() {
+    shown=true
+    db_input "$1" "$2" || shown=false
+    db_go || true
+    $shown
+}
+
+# Shows an error, and makes the questions named after it be asked again.
+again() {
+    db_fset "$1" seen false
+    db_input critical "$1" || true
+    shift
+    for q in "$@"; do
+        db_fset "$q" seen false
+    done
+}
+
+while :; do
+    ask high noiseirc/username && shown_username=true || shown_username=false
+    db_get noiseirc/username
+    username=$RET
+    if [ -z "$username" ] ||
+        { [ ${#username} -le 32 ] && ! printf '%s' "$username" | LC_ALL=C grep -q '[^A-Za-z0-9._-]'; }; then
+        break
+    fi
+    $shown_username || break
+    again noiseirc/bad-username noiseirc/username
+done
+
+if [ -n "$username" ]; then
+    while :; do
+        shown_password=false
+        ask high noiseirc/password && shown_password=true
+        db_get noiseirc/password
+        password=$RET
+        if [ "$(printf '%s' "$password" | wc -m)" -lt 8 ]; then
+            $shown_password || break
+            again noiseirc/bad-password noiseirc/password
+            continue
+        fi
+        ask high noiseirc/password-again || break
+        db_get noiseirc/password-again
+        [ "$RET" != "$password" ] || break
+        again noiseirc/password-mismatch noiseirc/password noiseirc/password-again
+    done
+elif [ ! -e "$db" ]; then
+    exit 0      # left for later
+fi
+
+# Roughly what the server accepts, which checks again.
+names_ok() {
+    [ -n "$1" ] || return 1
+    for name in $(printf '%s' "$1" | tr ',' ' '); do
+        printf '%s\n' "$name" | LC_ALL=C grep -Eqi \
+            '^(([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?\.?|\[?[0-9a-f:]*:[0-9a-f:.]*\]?)$' ||
+            return 1
+    done
+}
+
+while :; do
+    shown_names=false
+    ask high noiseirc/names && shown_names=true
+    db_get noiseirc/names
+    names=$RET
+    if names_ok "$names" || { [ -z "$names" ] && [ -e "$db" ]; }; then
+        break
+    fi
+    $shown_names || break
+    again noiseirc/bad-names noiseirc/names
+done
+
+if [ -n "$names" ] && [ "$names" != "$current" ]; then
+    ask high noiseirc/agree || true
+fi

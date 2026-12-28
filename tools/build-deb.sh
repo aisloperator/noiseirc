@@ -4,6 +4,7 @@
 #
 #     tools/build-deb.sh v0.1.0 [OUTPUT_DIR]     # default: target/deb
 #
+# Set CARGO_TARGET_DIR to share compiled crates between several builds.
 # Needs dpkg-dev (dpkg-deb, dpkg-shlibdeps), a C compiler and Rust.
 set -euo pipefail
 umask 022
@@ -36,9 +37,14 @@ export RUSTFLAGS="--remap-path-prefix=$src=/noiseirc --remap-path-prefix=$cargo_
 export CFLAGS="-ffile-prefix-map=$cargo_home=/cargo"
 SOURCE_DATE_EPOCH=$(git -C "$repo" log -1 --format=%ct "$tag^{commit}")
 export SOURCE_DATE_EPOCH
-(cd "$src" && CARGO_TARGET_DIR=$src/target cargo build --release --locked)
+target=${CARGO_TARGET_DIR:-$src/target}
+(cd "$src" && CARGO_TARGET_DIR=$target cargo build --release --locked)
 
-install -D -m 755 "$src/target/release/noiseirc" "$root/usr/bin/noiseirc"
+install -D -m 755 "$target/release/noiseirc" "$root/usr/bin/noiseirc"
+install -D -m 644 "$src/packaging/debian/noiseirc.service" \
+    "$root/usr/lib/systemd/system/noiseirc.service"
+install -m 755 "$src"/packaging/debian/{config,postinst,prerm,postrm} "$root/DEBIAN/"
+install -m 644 "$src/packaging/debian/templates" "$root/DEBIAN/"
 
 doc=$root/usr/share/doc/noiseirc
 install -D -m 644 "$src/README.md" "$doc/README.md"
@@ -70,7 +76,7 @@ Section: net
 Priority: optional
 Architecture: $arch
 Installed-Size: $(du -sk --exclude=DEBIAN "$root" | cut -f1)
-Depends: $shlib_depends
+Depends: $shlib_depends, adduser, debconf (>= 0.5) | debconf-2.0
 Maintainer: AI Sloperator <me@aisloperator.com>
 Homepage: https://www.aisloperator.com/
 Description: mobile-first IRC web app with a built-in bouncer

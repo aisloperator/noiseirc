@@ -55,15 +55,17 @@ The database is `noiseirc.sqlite` in the same directory as the executable.  If i
 
 ### Debian package
 
-Releases include a `.deb` for Debian 13 (amd64), which installs `/usr/bin/noiseirc`.  It does not create a user, a database or a service.  To set those up, do step 2 above, and then:
+Releases include a `.deb` for Debian 13 (amd64).  Do step 2 above first, and then:
 
 ```sh
 sudo apt install ./noiseirc_VERSION-1_amd64.deb
-sudo useradd --system --home-dir /var/lib/noiseirc --create-home noiseirc
-sudo -u noiseirc noiseirc --config --db /var/lib/noiseirc/noiseirc.sqlite
 ```
 
-Then use the systemd unit below, with `ExecStart=/usr/bin/noiseirc --db /var/lib/noiseirc/noiseirc.sqlite`.
+The installer asks for the same things as `noiseirc --config`, and then starts the server as a systemd service, `noiseirc`, which runs as the user `noiseirc`.  To reset an administrator's password or change the names later, run `sudo dpkg-reconfigure noiseirc`.  If you leave the username empty in a new installation, or debconf can't ask questions, the server doesn't start until you do that.
+
+The database is `/var/lib/noiseirc/noiseirc.sqlite`.  Upgrading or removing the package keeps it; **purging the package deletes it**.
+
+For unattended installation, preseed `noiseirc/username`, `noiseirc/password`, `noiseirc/password-again`, `noiseirc/names` and `noiseirc/agree` with `debconf-set-selections`.
 
 ### HTTPS certificate
 
@@ -76,6 +78,8 @@ To try things out without using up Let's Encrypt's rate limits, use its staging 
 To use certificate files from elsewhere instead, pass `--cert` and `--key`, and restart the server when they are renewed.  File paths configured with earlier versions keep working until a domain name or IP address is configured.
 
 ### systemd
+
+The Debian package includes a unit like this one.
 
 ```ini
 # /etc/systemd/system/noiseirc.service
@@ -102,9 +106,13 @@ The `noiseirc` user must own the database file and be able to write to its direc
 noiseirc [--db PATH] [--listen ADDR] [--cert PEM --key PEM]
          [--acme-directory URL] [--acme-ca PEM]
 noiseirc --config [--db PATH]
+noiseirc --config-batch --db PATH
+noiseirc --config-names --db PATH
 ```
 
 `--listen` defaults to `[::]:443` (falling back to `0.0.0.0:443` without IPv6).  Other ports are for development only, for example `--listen 127.0.0.1:8443`.
+
+`--config-batch` and `--config-names` are for the Debian package's scripts, in `packaging/debian/`: the first reads the answers to `--config` from standard input, and the second prints the configured names.
 
 ## Using the app
 

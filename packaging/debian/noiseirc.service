@@ -1,0 +1,14 @@
+[Unit]
+Description=NoiseIRC
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/noiseirc/noiseirc.sqlite
+
+[Service]
+ExecStart=/usr/bin/noiseirc --db /var/lib/noiseirc/noiseirc.sqlite
+User=noiseirc
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

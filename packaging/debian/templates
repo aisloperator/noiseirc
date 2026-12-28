@@ -1,0 +1,70 @@
+Template: noiseirc/username
+Type: string
+Description: Administrator username:
+ NoiseIRC needs an administrator, who logs in to the web app and can add
+ other users.  Usernames are 1-32 characters: letters, digits, '.', '_' or
+ '-'.
+ .
+ If this user already exists, they get a new password and become an
+ administrator.  Leave this empty to not create or change an administrator.
+ .
+ A new installation doesn't start until it has an administrator.  To set one
+ up later, run "dpkg-reconfigure noiseirc".
+
+Template: noiseirc/password
+Type: password
+Description: Password for the administrator:
+ Use at least 8 characters.
+
+Template: noiseirc/password-again
+Type: password
+Description: Password again:
+ Enter the same password again, to check that it was typed correctly.
+
+Template: noiseirc/names
+Type: string
+Description: Domain name or public IP address:
+ The server gets and renews its HTTPS certificate from Let's Encrypt
+ automatically.
+ .
+ Give the domain name or public IP address that people will use to reach it.
+ To use several, separate them with commas.  All of them must lead to this
+ server's port 443.
+
+Template: noiseirc/agree
+Type: boolean
+Default: false
+Description: Do you agree to Let's Encrypt's Subscriber Agreement?
+ Using Let's Encrypt means agreeing to its Subscriber Agreement, which is at
+ https://letsencrypt.org/repository/
+ .
+ If you don't agree, the HTTPS certificate settings are not changed.  A new
+ installation can't serve HTTPS until they are set up.
+
+Template: noiseirc/bad-username
+Type: error
+Description: Invalid username
+ Usernames are 1-32 characters: letters, digits, '.', '_' or '-'.
+
+Template: noiseirc/bad-password
+Type: error
+Description: Password too short
+ Use at least 8 characters.
+
+Template: noiseirc/password-mismatch
+Type: error
+Description: The passwords did not match
+ Enter the password again.
+
+Template: noiseirc/bad-names
+Type: error
+Description: Invalid domain name or IP address
+ Give one or more full domain names (such as chat.example.com) or public IP
+ addresses, separated by commas.
+
+Template: noiseirc/failed
+Type: error
+Description: NoiseIRC was not configured
+ The settings could not be saved: ${ERROR}
+ .
+ To try again, run "dpkg-reconfigure noiseirc".

@@ -1,0 +1,61 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule
+
+dir=/var/lib/noiseirc
+db=$dir/noiseirc.sqlite
+
+if [ "$1" = configure ]; then
+    if ! getent passwd noiseirc > /dev/null; then
+        adduser --quiet --system --group --no-create-home --home "$dir" noiseirc
+    fi
+    if [ ! -d "$dir" ]; then
+        install -d -o noiseirc -g "$(id -gn noiseirc)" -m 750 "$dir"
+    fi
+
+    db_get noiseirc/username
+    username=$RET
+    db_get noiseirc/names
+    names=$RET
+    if [ -n "$username" ] || { [ -n "$names" ] && [ -e "$db" ]; }; then
+        db_get noiseirc/password
+        password=$RET
+        db_get noiseirc/agree
+        agree=$RET
+        # printf is a shell builtin, so the password isn't visible in the process list.
+        if output=$(printf 'username=%s\npassword=%s\nnames=%s\nagree=%s\n' \
+            "$username" "$password" "$names" "$agree" |
+            runuser -u noiseirc -- /usr/bin/noiseirc --config-batch --db "$db" 2>&1); then
+            [ -z "$output" ] || echo "$output"
+        else
+            db_subst noiseirc/failed ERROR "$(printf '%s' "$output" | tr '\n' ' ')"
+            db_fset noiseirc/failed seen false
+            db_input critical noiseirc/failed || true
+            db_go || true
+            echo "noiseirc: not configured: $output"
+        fi
+        # The server's database has the settings now.  Don't keep the password,
+        # and don't apply old answers again when the package is upgraded.
+        for q in username password password-again names agree; do
+            db_reset noiseirc/$q
+            db_fset noiseirc/$q seen false
+        done
+    fi
+fi
+db_stop
+
+case "$1" in
+    configure | abort-upgrade | abort-deconfigure | abort-remove)
+        deb-systemd-helper unmask noiseirc.service > /dev/null || true
+        if deb-systemd-helper --quiet was-enabled noiseirc.service; then
+            deb-systemd-helper enable noiseirc.service > /dev/null || true
+        else
+            deb-systemd-helper update-state noiseirc.service > /dev/null || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload > /dev/null || true
+            # Without a database, the unit's condition keeps it from starting.
+            deb-systemd-invoke restart noiseirc.service > /dev/null || true
+        fi
+        ;;
+esac

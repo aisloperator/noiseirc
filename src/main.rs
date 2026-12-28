@@ -63,6 +63,8 @@ pub fn rfc3339(ms: i64) -> String {
 #[derive(Default)]
 struct Args {
     config: bool,
+    config_batch: bool,
+    config_names: bool,
     db: Option<PathBuf>,
     listen: Option<String>,
     cert: Option<PathBuf>,
@@ -76,6 +78,10 @@ Usage: noiseirc [OPTIONS]
 
   -c, --config         Create or update the database interactively (first
                        administrator account, domain name), then exit
+      --config-batch   Like --config, but read the answers from standard input,
+                       as lines of username=, password=, names= and agree=true
+                       (to Let's Encrypt's Subscriber Agreement); needs --db
+      --config-names   Print the configured domain names; needs --db
       --db PATH        SQLite database file (default: noiseirc.sqlite next to
                        the executable, else in the user data directory)
       --cert PATH      TLS certificate chain PEM file, instead of using
@@ -107,6 +113,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         };
         match name.as_str() {
             "-c" | "--config" => args.config = true,
+            "--config-batch" => args.config_batch = true,
+            "--config-names" => args.config_names = true,
             "--db" => args.db = Some(value("--db")?.into()),
             "--cert" => args.cert = Some(value("--cert")?.into()),
             "--key" => args.key = Some(value("--key")?.into()),
@@ -144,6 +152,10 @@ fn main() {
 fn run(args: Args) -> Result<()> {
     if args.config {
         return config::interactive(args.db);
+    }
+    if args.config_batch || args.config_names {
+        let path = args.db.ok_or("--db is needed with --config-batch and --config-names")?;
+        return if args.config_batch { config::batch(&path) } else { config::print_names(&path) };
     }
 
     let db_path = match args.db {

@@ -109,6 +109,32 @@ pub fn valid_username(u: &str) -> bool {
 
 pub const MIN_PASSWORD_LEN: usize = 8;
 
+/// Creates an administrator, or resets the password of an existing user and makes them one.
+/// Returns whether the user is new.
+fn set_admin(c: &rusqlite::Connection, username: &str, password: &str) -> crate::Result<bool> {
+    let hash = auth::hash_password(password);
+    match db::user_login(c, username)? {
+        Some((user, _)) => {
+            db::update_user(c, user.id, None, Some(&hash), Some(true))?;
+            db::delete_user_sessions(c, user.id, "")?;
+            Ok(false)
+        }
+        None => {
+            db::create_user(c, username, &hash, true)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Uses Let's Encrypt for `names` (as `parse_names` gives them, separated by spaces), instead of
+/// any certificate files configured before.
+fn set_tls_names(c: &rusqlite::Connection, names: &str) -> crate::Result<()> {
+    db::set_setting(c, "tls_names", names)?;
+    db::delete_setting(c, "tls_cert")?;
+    db::delete_setting(c, "tls_key")?;
+    Ok(())
+}
+
 /// Asks for the server's public names, for its Let's Encrypt certificate.
 fn configure_tls(c: &rusqlite::Connection) -> crate::Result<()> {
     println!("The server gets and renews its HTTPS certificate from Let's Encrypt automatically.");
@@ -141,9 +167,7 @@ fn configure_tls(c: &rusqlite::Connection) -> crate::Result<()> {
             _ => {}
         }
     }
-    db::set_setting(c, "tls_names", &names)?;
-    db::delete_setting(c, "tls_cert")?;
-    db::delete_setting(c, "tls_key")?;
+    set_tls_names(c, &names)?;
     println!("If the server is running, restart it to use the new names.");
     Ok(())
 }
@@ -196,17 +220,10 @@ pub fn interactive(db_path: Option<PathBuf>) -> crate::Result<()> {
             }
             break p;
         };
-        let hash = auth::hash_password(&password);
-        match db::user_login(&c, &username)? {
-            Some((user, _)) => {
-                db::update_user(&c, user.id, None, Some(&hash), Some(true))?;
-                db::delete_user_sessions(&c, user.id, "")?;
-                println!("Updated user {} as an administrator.", user.username);
-            }
-            None => {
-                db::create_user(&c, &username, &hash, true)?;
-                println!("Created administrator {username}.");
-            }
+        if set_admin(&c, &username, &password)? {
+            println!("Created administrator {username}.");
+        } else {
+            println!("Updated user {username} as an administrator.");
         }
     }
 
@@ -219,4 +236,87 @@ pub fn interactive(db_path: Option<PathBuf>) -> crate::Result<()> {
         }
     });
     Ok(())
+}
+
+/// Settings given to `--config-batch`.
+#[derive(Debug, Default, PartialEq)]
+struct Batch {
+    username: String,
+    password: String,
+    names: String,
+    agree: bool,
+}
+
+/// Parses and checks `key=value` lines.  Error messages never include the password.
+fn parse_batch(input: &str) -> crate::Result<Batch> {
+    let mut b = Batch::default();
+    for line in input.lines() {
+        match line.split_once('=') {
+            Some(("username", v)) => b.username = v.to_string(),
+            Some(("password", v)) => b.password = v.to_string(),
+            Some(("names", v)) => b.names = acme::parse_names(v)?.join(" "),
+            Some(("agree", v)) => b.agree = v == "true",
+            _ => return Err("expected lines of username=, password=, names= or agree=".into()),
+        }
+    }
+    if !b.username.is_empty() {
+        if !valid_username(&b.username) {
+            return Err("usernames are 1-32 characters: letters, digits, '.', '_' or '-'".into());
+        }
+        if b.password.chars().count() < MIN_PASSWORD_LEN {
+            return Err(format!("the password needs at least {MIN_PASSWORD_LEN} characters").into());
+        }
+    }
+    Ok(b)
+}
+
+/// `noiseirc --config-batch`: what `--config` does, with the answers read from standard input,
+/// for the Debian package.  Everything is checked before anything is changed.
+pub fn batch(path: &Path) -> crate::Result<()> {
+    let b = parse_batch(&std::io::read_to_string(std::io::stdin())?)?;
+    if b.username.is_empty() && !path.is_file() {
+        return Err("a new database needs an administrator".into());
+    }
+    let c = db::open(path)?;
+    if b.username.is_empty() && db::user_count(&c)? == 0 {
+        return Err("the database needs an administrator".into());
+    }
+    if !b.username.is_empty() {
+        set_admin(&c, &b.username, &b.password)?;
+    }
+    if !b.names.is_empty() && db::get_setting(&c, "tls_names")?.as_ref() != Some(&b.names) {
+        if b.agree {
+            set_tls_names(&c, &b.names)?;
+        } else {
+            println!("The HTTPS certificate settings were not changed, because Let's Encrypt's Subscriber Agreement was not agreed to.");
+        }
+    }
+    Ok(())
+}
+
+/// `noiseirc --config-names`: prints the configured names, if any, for the Debian package.
+pub fn print_names(path: &Path) -> crate::Result<()> {
+    if path.is_file() {
+        if let Some(names) = db::get_setting(&db::open(path)?, "tls_names")? {
+            println!("{names}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_input() {
+        let b = parse_batch("username=admin\npassword= a=b\\c %s \nnames=B.example.com, a.example.com\nagree=true\n").unwrap();
+        assert_eq!(b.password, " a=b\\c %s ");
+        assert_eq!(b.names, "a.example.com b.example.com");
+        assert!(b.agree);
+        assert_eq!(parse_batch("username=\npassword=\nnames=\nagree=false\n").unwrap(), Batch::default());
+        for bad in ["username=a b\npassword=longenough", "username=a\npassword=short", "names=localhost", "nonsense"] {
+            assert!(parse_batch(bad).is_err(), "{bad}");
+        }
+    }
 }
