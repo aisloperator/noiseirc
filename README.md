@@ -79,7 +79,7 @@ To use certificate files from elsewhere instead, pass `--cert` and `--key`, and 
 
 ### systemd
 
-The Debian package includes a unit like this one.
+The Debian package includes a unit like this one.  The server never runs as root: `AmbientCapabilities` lets it listen on port 443 as the `noiseirc` user, and the two lines after that keep it from getting any other privilege.
 
 ```ini
 # /etc/systemd/system/noiseirc.service
@@ -92,6 +92,8 @@ Wants=network-online.target
 ExecStart=/opt/noiseirc/noiseirc
 User=noiseirc
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
 Restart=on-failure
 
 [Install]
