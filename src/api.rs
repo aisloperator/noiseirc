@@ -348,7 +348,8 @@ async fn delete_user(ctx: &Arc<Ctx>, me: &User, id: i64) -> ApiResult {
 // first.  The server answers with `{"type":"state",…}` (everything currently known), then every
 // buffered event after `since`, then live events.  The app sends `{"type":"ack","seq":…}` as it
 // stores events, which lets the server drop them, and `{"type":"input","net":…,"target":…,
-// "text":…}` for what the user types.
+// "text":…}` for what the user types.  It sends `{"type":"ping"}` to check that the connection still
+// works, which the server answers with `{"type":"pong"}`.
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -371,6 +372,7 @@ enum ClientMsg {
         target: String,
         text: String,
     },
+    Ping,
 }
 
 enum Out {
@@ -494,6 +496,12 @@ async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc:
                             if out.send(text(msg.to_string())).await.is_err() {
                                 break;
                             }
+                        }
+                    }
+                    // Browsers hide WebSocket pings from the app, so it has its own.
+                    Ok(ClientMsg::Ping) => {
+                        if out.send(text(r#"{"type":"pong"}"#)).await.is_err() {
+                            break;
                         }
                     }
                     Ok(ClientMsg::Hello { .. }) | Err(_) => {}

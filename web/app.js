@@ -58,7 +58,7 @@ const S = {
   logs: store.get('logs', {}),      // tab key -> [{t, k, f, x, o, m}]
   unread: {},                       // tab key -> {n, mention}
   active: store.get('active', null),
-  ws: null, online: false, retry: 0, retryTimer: null, ackTimer: null, saveTimer: null,
+  ws: null, online: false, retry: 0, retryAt: 0, heardAt: 0, askedAt: 0, ackTimer: null, saveTimer: null,
 };
 
 function netFromState(n) {
@@ -389,29 +389,69 @@ function onServerMessage(m) {
 // ---------------------------------------------------------------------------------------------
 // Connection to the server (WebSocket)
 
+// A connection can die without the browser noticing: after airplane mode, for example, a WebSocket
+// can look open forever.  So checkConnection() runs every second, and asks the server for an answer
+// when nothing has arrived for a while.  It uses clock times, because timers stop while a phone
+// has the app suspended.
+
+const QUIET_MS = 20000;      // ask for an answer after hearing nothing for this long
+const ANSWER_MS = 8000;      // give up on the connection if no answer comes in this time
+
 function connect() {
   if (!S.token || S.ws) return;
-  clearTimeout(S.retryTimer);
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
   S.ws = ws;
+  S.heardAt = Date.now();
+  S.askedAt = 0;
   ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: S.token, since: S.seq, epoch: S.epoch, client: S.client }));
-  ws.onmessage = e => { try { onServerMessage(JSON.parse(e.data)); } catch (err) { console.error(err); } };
-  ws.onclose = () => {
+  ws.onmessage = e => {
     if (S.ws !== ws) return;
-    S.ws = null;
-    S.online = false;
-    $('#conn').classList.remove('on');
-    if (!S.token) return;
-    const delay = Math.min(30000, 1000 * 2 ** S.retry++);
-    S.retryTimer = setTimeout(connect, delay);
+    S.heardAt = Date.now();
+    S.askedAt = 0;
+    try { onServerMessage(JSON.parse(e.data)); } catch (err) { console.error(err); }
   };
+  ws.onclose = () => { if (S.ws === ws) disconnected(); };
 }
 
-function reconnectNow() {
-  if (S.ws && S.ws.readyState <= 1) return;
+/** Drops the current connection, if any, and schedules the next try. */
+function disconnected() {
+  const ws = S.ws;
   S.ws = null;
+  S.online = false;
+  ws?.close();
+  $('#conn').classList.remove('on');
+  if (S.menuOpen) renderMenu();
+  // Someone looking at the app shouldn't have to wait long once the network is back.
+  S.retryAt = Date.now() + Math.min(document.hidden ? 30000 : 5000, 1000 * 2 ** S.retry++);
+}
+
+/** Asks the server for an answer, to find out whether the connection still works. */
+function askServer() {
+  if (!S.askedAt && send({ type: 'ping' })) S.askedAt = Date.now();
+}
+
+function checkConnection() {
+  if (!S.token) return;
+  const now = Date.now();
+  if (!S.ws) {
+    if (now >= S.retryAt) connect();
+  } else if (!S.online) {
+    // Still connecting.  Allow more time after each failure, in case the network is just slow.
+    if (now - S.heardAt > Math.min(30000, 8000 + 2000 * S.retry)) disconnected();
+  } else if (S.askedAt) {
+    if (now - S.askedAt > ANSWER_MS) { S.retry = 0; disconnected(); connect(); }
+  } else if (now - S.heardAt > QUIET_MS) {
+    askServer();
+  }
+}
+
+/** The network or the app may have just come back: connect, or check the connection, right away. */
+function reconnectNow() {
+  // An attempt from before the network came back may be stuck, so start again.
+  if (S.ws && !S.online && Date.now() - S.heardAt > 2000) disconnected();
   S.retry = 0;
-  connect();
+  if (S.ws) askServer();
+  else connect();
 }
 
 function send(msg) {
@@ -431,6 +471,8 @@ document.addEventListener('visibilitychange', () => {
   if (a) delete S.unread[a.key];
   render();
 });
+setInterval(checkConnection, 1000);
+window.addEventListener('offline', () => { if (S.ws) disconnected(); });
 window.addEventListener('online', reconnectNow);
 window.addEventListener('pageshow', reconnectNow);
 
