@@ -63,7 +63,7 @@ sudo apt install ./noiseirc_VERSION-1_amd64.deb
 
 The installer asks for the same things as `noiseirc --config`, and then starts the server as a systemd service, `noiseirc`, which runs as the user `noiseirc`.  To reset an administrator's password or change the names later, run `sudo dpkg-reconfigure noiseirc`.  If you leave the username empty in a new installation, or debconf can't ask questions, the server doesn't start until you do that.
 
-The database is `/var/lib/noiseirc/noiseirc.sqlite`.  Upgrading or removing the package keeps it; **purging the package deletes it**.
+The database is `/var/lib/noiseirc/noiseirc.sqlite`: the service sets `XDG_DATA_HOME` to `/var/lib`, the standard place for the data of system services.  Only the `noiseirc` user and root have access to it.  Start and stop the server with `sudo systemctl start noiseirc` and `sudo systemctl stop noiseirc`; its log is in `journalctl -u noiseirc`.  Upgrading or removing the package keeps it; **purging the package deletes it**.
 
 For unattended installation, preseed `noiseirc/username`, `noiseirc/password`, `noiseirc/password-again`, `noiseirc/names` and `noiseirc/agree` with `debconf-set-selections`.
 

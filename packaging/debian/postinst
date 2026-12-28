@@ -10,7 +10,7 @@ if [ "$1" = configure ]; then
         adduser --quiet --system --group --no-create-home --home "$dir" noiseirc
     fi
     if [ ! -d "$dir" ]; then
-        install -d -o noiseirc -g "$(id -gn noiseirc)" -m 750 "$dir"
+        install -d -o noiseirc -g "$(id -gn noiseirc)" -m 700 "$dir"
     fi
 
     db_get noiseirc/username
