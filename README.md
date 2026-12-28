@@ -55,10 +55,10 @@ The database is `noiseirc.sqlite` in the same directory as the executable.  If i
 
 ### Debian package
 
-Releases include a `.deb` for Debian 13 (amd64).  Do step 2 above first, and then:
+Releases include a `.deb` for Debian 13, for amd64 and for arm64 (64-bit ARM, such as AWS Graviton).  Do step 2 above first, and then:
 
 ```sh
-sudo apt install ./noiseirc_VERSION-1_amd64.deb
+sudo apt install ./noiseirc_VERSION-1_amd64.deb     # or _arm64.deb
 ```
 
 The installer asks for the same things as `noiseirc --config`, and then starts the server as a systemd service, `noiseirc`, which runs as the user `noiseirc`.  To reset an administrator's password or change the names later, run `sudo dpkg-reconfigure noiseirc`.  If you leave the username empty in a new installation, or debconf can't ask questions, the server doesn't start until you do that.
@@ -144,5 +144,5 @@ The HTTP API (all except login take `Authorization: Bearer <token>`):
 - `cargo test` runs the unit tests.  `cargo test -- --ignored` also checks request signing against Let's Encrypt's staging server (without creating an account).
 - `--acme-directory` and `--acme-ca` point the server at a local ACME test server.
 - The web app is plain HTML, CSS and JavaScript in `web/`, with no build step; it is compiled into the binary with `include_bytes!`, so rebuild after changing it.
-- `tools/build-deb.sh vX.Y.Z` builds the Debian package of a tagged release.
+- `tools/build-deb.sh vX.Y.Z` builds the Debian packages of a tagged release, for amd64 and arm64.  Every GitHub release includes both.  It cross-compiles, so it needs the arm64 packages listed under **Building**.
 - `tools/make-icons.py` regenerates the app icons using only the Python standard library.
