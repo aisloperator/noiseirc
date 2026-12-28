@@ -53,6 +53,18 @@ Crate dependencies: `tokio`, `rustls` + `tokio-rustls` (with the *ring* crypto b
 
 The database is `noiseirc.sqlite` in the same directory as the executable.  If it isn't there (or, for `--config`, if that directory isn't writable), the user's data directory is used: `$XDG_DATA_HOME/noiseirc/` or `~/.local/share/noiseirc/` on Linux, `~/Library/Application Support/noiseirc/` on macOS, `%APPDATA%\noiseirc\` on Windows.  `--db PATH` overrides both.
 
+### Debian package
+
+Releases include a `.deb` for Debian 13 (amd64), which installs `/usr/bin/noiseirc`.  It does not create a user, a database or a service.  To set those up, do step 2 above, and then:
+
+```sh
+sudo apt install ./noiseirc_VERSION-1_amd64.deb
+sudo useradd --system --home-dir /var/lib/noiseirc --create-home noiseirc
+sudo -u noiseirc noiseirc --config --db /var/lib/noiseirc/noiseirc.sqlite
+```
+
+Then use the systemd unit below, with `ExecStart=/usr/bin/noiseirc --db /var/lib/noiseirc/noiseirc.sqlite`.
+
 ### HTTPS certificate
 
 The server requests its certificate from [Let's Encrypt](https://letsencrypt.org/) when it first starts, and renews it without a restart: with a third of its lifetime left, or half for lifetimes under ten days.  Certificates that include an IP address last only about six days, because that is all Let's Encrypt offers for them.
@@ -122,4 +134,5 @@ The HTTP API (all except login take `Authorization: Bearer <token>`):
 - `cargo test` runs the unit tests.  `cargo test -- --ignored` also checks request signing against Let's Encrypt's staging server (without creating an account).
 - `--acme-directory` and `--acme-ca` point the server at a local ACME test server.
 - The web app is plain HTML, CSS and JavaScript in `web/`, with no build step; it is compiled into the binary with `include_bytes!`, so rebuild after changing it.
+- `tools/build-deb.sh vX.Y.Z` builds the Debian package of a tagged release.
 - `tools/make-icons.py` regenerates the app icons using only the Python standard library.
