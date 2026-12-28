@@ -1,6 +1,6 @@
 [package]
 name = "noiseirc"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Mobile-first offline-capable IRC web app with a built-in IRC bouncer server"
 authors = ["AI Sloperator <https://www.aisloperator.com/>"]
