@@ -38,19 +38,12 @@ const bare = m => m.replace(/^[~&@%+]+/, '');
 const tabKey = (net, target) => target ? `${net}/${lower(target)}` : `${net}`;
 const fmtTime = ts => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-function newClientId() {
-  const id = (crypto.randomUUID && crypto.randomUUID()) || String(Math.random()).slice(2) + Date.now();
-  store.set('client', id);
-  return id;
-}
-
 // ---------------------------------------------------------------------------------------------
 // State
 
 const S = {
   token: store.get('token', null),
   user: store.get('user', null),
-  client: store.get('client', null) || newClientId(),
   epoch: store.get('epoch', ''),
   seq: store.get('seq', 0),
   stateSeq: 0,
@@ -361,6 +354,7 @@ function onServerMessage(m) {
       S.nets = {};
       for (const n of m.networks) S.nets[n.id] = netFromState(n);
       if (m.gap) for (const id of Object.keys(S.nets)) addLine(tabKey(id), { k: 'info', x: 'Some messages from while you were away may be missing.' });
+      for (const t of m.missed) addToTarget(t.net, t.target, { k: 'info', x: '…some messages were missed…' }, t.ts);
       if (!tabs().some(t => t.key === S.active)) S.active = tabs()[0]?.key ?? null;
       render();
       if (S.menuOpen) renderMenu();
@@ -370,11 +364,10 @@ function onServerMessage(m) {
     case 'auth_failed':
       logout();
       break;
-    case 'gap': {
-      const a = activeTab();
-      if (a) addLine(tabKey(a.net), { k: 'info', x: 'Some messages may be missing.' });
+    case 'replayed':
+      // The server doesn't keep every event, so the last one replayed can be from before this.
+      if (m.seq > S.seq) { S.seq = m.seq; ackSoon(); saveSoon(); }
       break;
-    }
     case 'error': {
       const a = activeTab();
       const key = a && a.net === m.net ? a.key : tabKey(m.net);
@@ -403,7 +396,7 @@ function connect() {
   S.ws = ws;
   S.heardAt = Date.now();
   S.askedAt = 0;
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: S.token, since: S.seq, epoch: S.epoch, client: S.client }));
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: S.token, since: S.seq, epoch: S.epoch }));
   ws.onmessage = e => {
     if (S.ws !== ws) return;
     S.heardAt = Date.now();
@@ -562,6 +555,7 @@ function renderMenu() {
     h('button', { class: 'btn wide', onclick: () => editNetwork(null) }, '+ Add network'),
     h('h3', {}, 'Account'),
     S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showUsers }, 'Users') : null,
+    S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showSettings }, 'Server settings') : null,
     h('button', { class: 'btn wide', onclick: changePassword }, 'Change password'),
     h('button', { class: 'btn wide danger', onclick: () => { closePanel(); logout(); } }, 'Log out'),
   ]);
@@ -682,6 +676,30 @@ async function showUsers() {
       h('button', { class: 'btn primary wide' }, 'Add user')),
     h('button', { class: 'btn wide', onclick: renderMenu }, 'Back'),
   ]);
+}
+
+async function showSettings() {
+  S.menuOpen = false;
+  let cur;
+  try { cur = await api('GET', 'settings'); } catch (err) { alert(err.message); return; }
+  const number = (value, max) => h('input', { class: 'field', type: 'number', min: '1', max: String(max), required: true, value: String(value) });
+  const days = number(cur.message_max_days, 365);
+  const count = number(cur.tab_max_messages, 1000);
+  const error = formError();
+  openPanel(h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      try {
+        await api('PUT', 'settings', { message_max_days: Number(days.value), tab_max_messages: Number(count.value) });
+        renderMenu();
+      } catch (err) { showError(error, err); }
+    },
+  }, h('h2', {}, 'Server settings'),
+  h('p', {}, 'The server keeps messages in memory only until your devices have had time to get them: one day, once any device has a message.'),
+  h('label', {}, 'Days to keep messages that no device has received'), days,
+  h('label', {}, 'Messages to keep for each tab of each user'), count,
+  error,
+  h('div', { class: 'actions' }, h('button', { class: 'btn primary' }, 'Save'), h('button', { type: 'button', class: 'btn', onclick: renderMenu }, 'Cancel'))));
 }
 
 function showMembers() {

@@ -13,7 +13,7 @@ Portions Copyright.  No license is given.
   - serves a greeting page at `/`, with a button to launch the app and instructions for adding it to a phone's home screen;
   - serves the app itself at `/app`: static files compiled into the binary, with a service worker so it opens offline;
   - offers a JSON API under `/api/`, authenticated to the user;
-  - keeps each user's IRC networks connected while the app is closed, holding events the app hasn't received yet in RAM (bounded), and replays them when the app comes back.
+  - keeps each user's IRC networks connected while the app is closed, holding recent messages in RAM for a limited time, and replays what the app missed when it comes back.
 - **One SQLite file** holds all persistent state: users (with administrators), sessions, IRC networks and their servers, which networks are connected, joined channels, open private chats, and the TLS certificate with its private key.  No message logs or analytics are stored.  The schema is migrated automatically at startup.
 
 ## Building
@@ -122,9 +122,22 @@ Open `https://your-server/`, tap **Open NoiseIRC**, log in, and add a network fr
 
 Commands typed in the message field: `/join #channel [key]`, `/part [#channel] [reason]`, `/close` (leave the channel, or close the private chat), `/msg nick text`, `/query nick`, `/me action`, `/notice target text`, `/nick newnick`, `/topic [new topic]`, `/away [message]`, `/connect`, `/disconnect`, and `/quote raw IRC line`.  Other `/commands` are sent to the IRC server as they are.  Start a message with `//` to send a literal `/`.
 
+## How long the server keeps messages
+
+The server is only a temporary buffer for messages, in RAM and never on disk.  Every hour, it deletes the messages that:
+
+- at least one of the user's devices has received, and that were stored at least 24 hours ago (so that the user's other devices have a day to get them too); or
+- were stored at least 30 days ago, received or not (`message_max_days`).
+
+It also keeps at most 100 messages for each tab of each user (`tab_max_messages`), deleting the oldest when a new one comes in.  Other events, such as people joining, are kept in the same way, but counted separately.  All of a user's tabs together are limited to 10,000 messages and events, or 4 MiB.
+
+Administrators can change the two named numbers in the app, under ☰ → **Server settings**.  Changes apply immediately.
+
+When messages were deleted before a device got them, the app shows "…some messages were missed…" in that tab.
+
 ## How the app talks to the bouncer
 
-The app opens a WebSocket to `/api/ws` and sends `{"type":"hello","token":…,"since":N,"epoch":…,"client":…}`, where `since` is the last event sequence number it has stored.  The server answers with a `state` snapshot (networks, connection status, joined channels with topics and members, and open private chats), replays every buffered event after `since`, and then sends events live.  The app acknowledges what it has stored with `{"type":"ack","seq":N}`.  When it has heard nothing for a while, it sends `{"type":"ping"}`, and if the server doesn't answer with `{"type":"pong"}` in time, it reconnects.  Each user's buffer drops events once every app instance seen in the last week has acknowledged them, and is capped at 10,000 events or 4 MiB.  If events were dropped before an app got them, or the server restarted, the app is told some messages may be missing.
+The app opens a WebSocket to `/api/ws` and sends `{"type":"hello","token":…,"since":N,"epoch":…}`, where `since` is the last event sequence number it has stored.  The server answers with a `state` snapshot (networks, connection status, joined channels with topics and members, and open private chats), replays every buffered event after `since`, sends `{"type":"replayed","seq":N}`, and then sends events live.  The app acknowledges what it has stored with `{"type":"ack","seq":N}`.  When it has heard nothing for a while, it sends `{"type":"ping"}`, and if the server doesn't answer with `{"type":"pong"}` in time, it reconnects.  The `state` lists the tabs where the app missed messages in `missed`, and has `gap` set if the server restarted since the app last connected, which loses all buffered messages.
 
 The HTTP API (all except login take `Authorization: Bearer <token>`):
 
@@ -138,6 +151,7 @@ The HTTP API (all except login take `Authorization: Bearer <token>`):
 | `GET, PUT, DELETE /api/networks/{id}` | Read, edit or delete one network |
 | `POST /api/networks/{id}/connect`, `/disconnect` | Connect or disconnect |
 | `GET, POST /api/users`, `PUT, DELETE /api/users/{id}` | Manage users (administrators only) |
+| `GET, PUT /api/settings` | `{message_max_days, tab_max_messages}` (administrators only) |
 
 ## Development
 

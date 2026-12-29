@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::bouncer::Limits;
 use crate::now_ms;
 
 /// Schema migrations.  Entry `i` upgrades a database from `user_version` `i` to `i + 1`.
@@ -173,6 +174,27 @@ pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<(
 pub fn delete_setting(c: &Connection, key: &str) -> rusqlite::Result<()> {
     c.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())
+}
+
+const MESSAGE_MAX_DAYS: &str = "message_max_days";
+const TAB_MAX_MESSAGES: &str = "tab_max_messages";
+
+/// The message buffer limits, with defaults for those not set.
+pub fn load_limits(c: &Connection) -> rusqlite::Result<Limits> {
+    let get = |key, default| Ok::<u32, rusqlite::Error>(get_setting(c, key)?.and_then(|v| v.parse().ok()).unwrap_or(default));
+    let d = Limits::default();
+    let limits = Limits {
+        message_max_days: get(MESSAGE_MAX_DAYS, d.message_max_days)?,
+        tab_max_messages: get(TAB_MAX_MESSAGES, d.tab_max_messages)?,
+    };
+    Ok(if limits.validate().is_ok() { limits } else { d })
+}
+
+pub fn save_limits(c: &mut Connection, limits: &Limits) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    set_setting(&tx, MESSAGE_MAX_DAYS, &limits.message_max_days.to_string())?;
+    set_setting(&tx, TAB_MAX_MESSAGES, &limits.tab_max_messages.to_string())?;
+    tx.commit()
 }
 
 // ---------------------------------------------------------------------------------------------

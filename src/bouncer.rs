@@ -1,14 +1,16 @@
 //! The bouncer: per-user live IRC state, and the in-RAM buffer of events the app hasn't received.
 //!
 //! Every IRC happening is an [`EventKind`] emitted to the user's [`UserHub`].  The hub applies it
-//! to its live state (channels, members, nick), numbers it with a sequence number, keeps it in a
-//! bounded buffer, and broadcasts it to the user's connected app instances.  An app that
-//! reconnects says the last sequence number it saw and gets the rest replayed.
+//! to its live state (channels, members, nick), numbers it with a sequence number, and broadcasts it
+//! to the user's connected app instances.  Events that show up as lines in the app are also kept in
+//! a buffer for a limited time (see [`Limits`]).  An app that reconnects says the last sequence
+//! number it saw, and gets the live state and the buffered events after that.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
@@ -16,13 +18,43 @@ use crate::db::{self, Db};
 use crate::irc::{self, is_channel, lower};
 use crate::now_ms;
 
-/// Per-user buffer limits.  Events already acknowledged by every recently seen app instance are
-/// dropped sooner.
+const HOUR_MS: i64 = 3600 * 1000;
+/// How often expired messages are deleted from the buffers.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
+/// How long a message is kept after it was stored, even though an app instance has received it, so
+/// that the user's other app instances can get it too.
+const SEEN_KEEP_MS: i64 = 24 * HOUR_MS;
+/// Overall limits for one user, whatever the number of tabs.
 const BUFFER_MAX_EVENTS: usize = 10_000;
 const BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// App instances not seen for this long no longer hold events in the buffer.
-const CLIENT_STALE_MS: i64 = 7 * 24 * 3600 * 1000;
-const MAX_CLIENTS: usize = 32;
+
+/// The administrators' settings for how much is buffered, and for how long.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limits {
+    /// Days until a message is deleted even if no app instance has received it.
+    pub message_max_days: u32,
+    /// Messages stored for each tab of each user.  Other events, such as joins, are limited to the
+    /// same number separately, so that they don't push out messages.
+    pub tab_max_messages: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { message_max_days: 30, tab_max_messages: 100 }
+    }
+}
+
+impl Limits {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=365).contains(&self.message_max_days) {
+            return Err("days to keep messages must be 1 to 365");
+        }
+        if !(1..=1000).contains(&self.tab_max_messages) {
+            return Err("messages to keep for each tab must be 1 to 1000");
+        }
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -213,63 +245,171 @@ fn apply(net: &mut NetState, kind: &mut EventKind) {
     }
 }
 
+/// What the per-tab limit applies to: the messages of a tab, or its other events.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Group {
+    net: i64,
+    /// The tab's target in lowercase; empty for the network's own tab.
+    tab: String,
+    message: bool,
+}
+
+/// The group to buffer an event in.  `None` for events that only change the live state, which an app
+/// gets whole when it connects.
+fn group(net: i64, kind: &EventKind) -> Option<Group> {
+    let (tab, message) = match kind {
+        EventKind::Message { target, .. } => (lower(target), true),
+        EventKind::Info { target, .. } => (lower(target), false),
+        EventKind::Join { channel, .. }
+        | EventKind::Part { channel, .. }
+        | EventKind::Kick { channel, .. }
+        | EventKind::Topic { channel, .. } => (lower(channel), false),
+        // These can be about several channels.
+        EventKind::Quit { .. } | EventKind::Nick { .. } => (String::new(), false),
+        EventKind::Names { .. }
+        | EventKind::Status { .. }
+        | EventKind::QueryOpen { .. }
+        | EventKind::QueryClose { .. }
+        | EventKind::NetworkUpdated { .. }
+        | EventKind::NetworkRemoved {} => return None,
+    };
+    Some(Group { net, tab, message })
+}
+
+struct Stored {
+    ev: Arc<Ev>,
+    ts: i64,
+    group: Group,
+}
+
 struct Inner {
     next_seq: u64,
-    buffer: VecDeque<Arc<Ev>>,
+    limits: Limits,
+    /// Buffered events, by sequence number.
+    buffer: BTreeMap<u64, Stored>,
+    /// Sequence numbers of the buffered events in each group, oldest first.
+    groups: HashMap<Group, VecDeque<u64>>,
     bytes: usize,
-    /// Highest sequence number dropped because the buffer was full.
-    evicted_upto: u64,
-    /// App instance id → (last acknowledged sequence number, last seen time).
-    clients: HashMap<String, (u64, i64)>,
+    /// Highest sequence number that any app instance has received.
+    seen: u64,
+    /// The last message deleted from each tab, as its sequence number and time, by network and
+    /// lowercase target.  Shows which app instances missed messages.
+    deleted: HashMap<(i64, String), (u64, i64)>,
     nets: BTreeMap<i64, NetState>,
     next_gen: u64,
 }
 
 impl Inner {
-    fn push(&mut self, net: i64, kind: &EventKind, live: &broadcast::Sender<Arc<Ev>>) {
+    fn new(nets: BTreeMap<i64, NetState>, limits: Limits) -> Inner {
+        Inner {
+            next_seq: 1,
+            limits,
+            buffer: BTreeMap::new(),
+            groups: HashMap::new(),
+            bytes: 0,
+            seen: 0,
+            deleted: HashMap::new(),
+            nets,
+            next_gen: 1,
+        }
+    }
+
+    fn push(&mut self, net: i64, kind: &EventKind, now: i64) -> Arc<Ev> {
         let seq = self.next_seq;
         self.next_seq += 1;
-        let json = serde_json::to_string(&EventOut { seq, ts: now_ms(), net, kind }).unwrap_or_default();
+        let json = serde_json::to_string(&EventOut { seq, ts: now, net, kind }).unwrap_or_default();
         let ev = Arc::new(Ev { seq, json: json.into() });
-        self.bytes += ev.json.len();
-        self.buffer.push_back(ev.clone());
-        self.trim();
-        let _ = live.send(ev);
+        // A removed network can still have some last events, which aren't worth keeping.
+        if let Some(group) = group(net, kind).filter(|_| self.nets.contains_key(&net)) {
+            self.bytes += ev.json.len();
+            self.groups.entry(group.clone()).or_default().push_back(seq);
+            self.buffer.insert(seq, Stored { ev: ev.clone(), ts: now, group: group.clone() });
+            self.trim_group(&group);
+            while self.buffer.len() > BUFFER_MAX_EVENTS || self.bytes > BUFFER_MAX_BYTES {
+                let Some((&oldest, _)) = self.buffer.first_key_value() else { break };
+                self.delete(oldest);
+            }
+        }
+        ev
     }
 
-    fn trim(&mut self) {
-        let now = now_ms();
-        self.clients.retain(|_, (_, seen)| now - *seen < CLIENT_STALE_MS);
-        let acked = self.clients.values().map(|c| c.0).min();
-        while let Some(front) = self.buffer.front() {
-            let full = self.buffer.len() > BUFFER_MAX_EVENTS || self.bytes > BUFFER_MAX_BYTES;
-            let received = acked.is_some_and(|a| front.seq <= a);
-            if !full && !received {
+    fn delete(&mut self, seq: u64) {
+        let Some(Stored { ev, ts, group }) = self.buffer.remove(&seq) else { return };
+        self.bytes -= ev.json.len();
+        if let Some(seqs) = self.groups.get_mut(&group) {
+            seqs.retain(|s| *s != seq);
+            if seqs.is_empty() {
+                self.groups.remove(&group);
+            }
+        }
+        if group.message {
+            let last = self.deleted.entry((group.net, group.tab)).or_insert((seq, ts));
+            *last = (*last).max((seq, ts));
+        }
+    }
+
+    /// Deletes a group's oldest events beyond the per-tab limit.
+    fn trim_group(&mut self, group: &Group) {
+        while let Some(seqs) = self.groups.get(group) {
+            if seqs.len() <= self.limits.tab_max_messages as usize {
                 break;
             }
-            if full && !received {
-                self.evicted_upto = front.seq;
-            }
-            self.bytes -= front.json.len();
-            self.buffer.pop_front();
+            self.delete(seqs[0]);
         }
     }
 
-    fn since(&self, seq: u64) -> (Vec<Arc<Ev>>, bool) {
-        let evs = self.buffer.iter().filter(|e| e.seq > seq).cloned().collect();
-        (evs, seq < self.evicted_upto)
+    /// Deletes everything that has expired or is beyond the limits.
+    fn cleanup(&mut self, now: i64) {
+        let max_age = i64::from(self.limits.message_max_days) * 24 * HOUR_MS;
+        let expired: Vec<u64> = self
+            .buffer
+            .iter()
+            .filter(|(seq, s)| {
+                let age = now - s.ts;
+                age >= max_age || (age >= SEEN_KEEP_MS && **seq <= self.seen)
+            })
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in expired {
+            self.delete(seq);
+        }
+        let groups: Vec<Group> = self.groups.keys().cloned().collect();
+        for g in &groups {
+            self.trim_group(g);
+        }
+        // Closed tabs have nowhere to say that messages were missed.
+        let nets = &self.nets;
+        self.deleted.retain(|(net, tab), _| {
+            nets.get(net).is_some_and(|n| {
+                tab.is_empty() || n.channels.contains_key(tab) || contains_ci(&n.saved, tab) || contains_ci(&n.queries, tab)
+            })
+        });
     }
 
-    fn touch_client(&mut self, client: &str, acked: u64) {
-        if !self.clients.contains_key(client) && self.clients.len() >= MAX_CLIENTS {
-            // Forget the longest-unseen instance.
-            if let Some(k) = self.clients.iter().min_by_key(|(_, c)| c.1).map(|(k, _)| k.clone()) {
-                self.clients.remove(&k);
-            }
+    fn remove_network(&mut self, net: i64) {
+        self.nets.remove(&net);
+        let seqs: Vec<u64> = self.buffer.iter().filter(|(_, s)| s.group.net == net).map(|(seq, _)| *seq).collect();
+        for seq in seqs {
+            self.delete(seq);
         }
-        let e = self.clients.entry(client.to_string()).or_insert((acked, 0));
-        e.0 = e.0.max(acked);
-        e.1 = now_ms();
+        self.deleted.retain(|(n, _), _| *n != net);
+    }
+
+    fn since(&self, seq: u64) -> Vec<Arc<Ev>> {
+        self.buffer.range(seq.saturating_add(1)..).map(|(_, s)| s.ev.clone()).collect()
+    }
+
+    /// Tabs with deleted messages after `seq`, with the time of the last one.
+    fn missed(&self, seq: u64) -> Vec<(i64, &str, i64)> {
+        self.deleted
+            .iter()
+            .filter(|(_, (last, _))| *last > seq)
+            .map(|((net, tab), (_, ts))| (*net, tab.as_str(), *ts))
+            .collect()
+    }
+
+    fn ack(&mut self, seq: u64) {
+        self.seen = self.seen.max(seq.min(self.next_seq - 1));
     }
 }
 
@@ -301,15 +441,20 @@ impl UserHub {
         if let Some(ns) = g.nets.get_mut(&net) {
             apply(ns, &mut kind);
         }
-        g.push(net, &kind, &self.live);
+        let ev = g.push(net, &kind, now_ms());
+        let _ = self.live.send(ev);
     }
 
-    /// Subscribes an app instance, returning the current state and the events it missed.
-    pub fn attach(&self, client: &str, since: u64, user: &db::User, gap: bool) -> Attach {
-        let mut g = self.lock();
+    /// Subscribes an app instance, returning the current state and the buffered events after
+    /// `since`.  An app that is `new` isn't told about messages from before it that are gone.
+    pub fn attach(&self, since: u64, user: &db::User, gap: bool, new: bool) -> Attach {
+        let g = self.lock();
         let rx = self.live.subscribe();
-        g.touch_client(client, since);
-        let (replay, evicted) = g.since(since);
+        let replay = g.since(since);
+        let missed: Vec<_> = if new { Vec::new() } else { g.missed(since) }
+            .into_iter()
+            .map(|(net, target, ts)| json!({ "net": net, "target": target, "ts": ts }))
+            .collect();
         let last_seq = g.next_seq - 1;
         let networks: Vec<_> = g
             .nets
@@ -331,21 +476,15 @@ impl UserHub {
             })
             .collect();
         let state = json!({
-            "type": "state", "epoch": self.epoch, "seq": last_seq, "gap": gap || evicted,
+            "type": "state", "epoch": self.epoch, "seq": last_seq, "gap": gap, "missed": missed,
             "user": user, "networks": networks,
         });
         Attach { rx, state: state.to_string(), replay, last_seq }
     }
 
-    pub fn events_since(&self, seq: u64) -> (Vec<Arc<Ev>>, bool) {
-        self.lock().since(seq)
-    }
-
-    pub fn ack(&self, client: &str, seq: u64) {
-        let mut g = self.lock();
-        let seq = seq.min(g.next_seq - 1);
-        g.touch_client(client, seq);
-        g.trim();
+    /// An app instance has received everything up to `seq`.
+    pub fn ack(&self, seq: u64) {
+        self.lock().ack(seq);
     }
 
     pub fn status(&self, net: i64) -> Option<Status> {
@@ -446,6 +585,7 @@ impl UserHub {
 /// All users' hubs.
 pub struct Bouncer {
     db: Db,
+    limits: RwLock<Limits>,
     hubs: tokio::sync::Mutex<HashMap<i64, Arc<UserHub>>>,
 }
 
@@ -463,8 +603,37 @@ fn net_state(n: &db::Network, saved: Vec<String>, queries: Vec<String>) -> NetSt
 }
 
 impl Bouncer {
-    pub fn new(db: Db) -> Arc<Bouncer> {
-        Arc::new(Bouncer { db, hubs: tokio::sync::Mutex::new(HashMap::new()) })
+    pub fn new(db: Db, limits: Limits) -> Arc<Bouncer> {
+        Arc::new(Bouncer { db, limits: RwLock::new(limits), hubs: tokio::sync::Mutex::new(HashMap::new()) })
+    }
+
+    pub fn limits(&self) -> Limits {
+        *self.limits.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Saves new limits and applies them right away.
+    pub async fn set_limits(&self, limits: Limits) -> crate::Result<()> {
+        // Holding this keeps hubs from being created with the old limits, and changes in order.
+        let hubs = self.hubs.lock().await;
+        self.db.call(move |c| db::save_limits(c, &limits)).await?;
+        *self.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
+        for h in hubs.values() {
+            let mut g = h.lock();
+            g.limits = limits;
+            g.cleanup(now_ms());
+        }
+        Ok(())
+    }
+
+    /// Deletes expired messages every [`CLEANUP_INTERVAL`], forever.
+    pub async fn run_cleanup(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(CLEANUP_INTERVAL);
+        loop {
+            tick.tick().await;
+            for h in self.hubs.lock().await.values() {
+                h.lock().cleanup(now_ms());
+            }
+        }
     }
 
     pub async fn hub(&self, user_id: i64) -> crate::Result<Arc<UserHub>> {
@@ -489,15 +658,7 @@ impl Bouncer {
             user_id,
             db: self.db.clone(),
             epoch: crate::auth::hex(&crate::auth::random_bytes::<8>()),
-            inner: Mutex::new(Inner {
-                next_seq: 1,
-                buffer: VecDeque::new(),
-                bytes: 0,
-                evicted_upto: 0,
-                clients: HashMap::new(),
-                nets: nets.into_iter().collect(),
-                next_gen: 1,
-            }),
+            inner: Mutex::new(Inner::new(nets.into_iter().collect(), self.limits())),
             live,
         });
         hubs.insert(user_id, hub.clone());
@@ -537,7 +698,7 @@ impl Bouncer {
     pub async fn network_removed(&self, user_id: i64, net: i64) -> crate::Result<()> {
         let hub = self.hub(user_id).await?;
         hub.stop(net, "Network removed");
-        hub.lock().nets.remove(&net);
+        hub.lock().remove_network(net);
         hub.emit(net, EventKind::NetworkRemoved {});
         Ok(())
     }
@@ -701,31 +862,84 @@ mod tests {
         assert!(n.channels.is_empty() && n.saved.is_empty());
     }
 
+    const DAY: i64 = 24 * HOUR_MS;
+
+    fn inner(limits: Limits) -> Inner {
+        let mut n = net();
+        n.saved = vec!["#a".into(), "#b".into()];
+        Inner::new(BTreeMap::from([(1, n)]), limits)
+    }
+
+    fn msg(target: &str) -> EventKind {
+        EventKind::Message { target: target.into(), from: "bob".into(), text: "x".into(), kind: MsgKind::Privmsg, own: false }
+    }
+
+    fn seqs(i: &Inner) -> Vec<u64> {
+        i.since(0).iter().map(|e| e.seq).collect()
+    }
+
     #[test]
-    fn buffer_trims_acked_and_overflow() {
-        let (live, _) = broadcast::channel(4);
-        let mut inner = Inner {
-            next_seq: 1,
-            buffer: VecDeque::new(),
-            bytes: 0,
-            evicted_upto: 0,
-            clients: HashMap::new(),
-            nets: BTreeMap::new(),
-            next_gen: 1,
-        };
-        let ev = EventKind::Info { text: "x".into(), target: String::new() };
+    fn expires_seen_and_old_messages() {
+        let mut i = inner(Limits::default());
+        i.push(1, &msg("#a"), 0);
+        i.push(1, &msg("#a"), 0);
+        i.push(1, &msg("#a"), DAY);
+        i.ack(1);
+        i.cleanup(DAY - 1);
+        assert_eq!(seqs(&i), [1, 2, 3], "seen messages stay for a day");
+        i.cleanup(DAY);
+        assert_eq!(seqs(&i), [2, 3], "unseen messages stay longer");
+        i.cleanup(30 * DAY - 1);
+        assert_eq!(seqs(&i), [2, 3]);
+        i.cleanup(30 * DAY);
+        assert_eq!(seqs(&i), [3]);
+        assert_eq!(i.missed(1), [(1, "#a", 0)]);
+        assert!(i.missed(2).is_empty());
+        i.cleanup(31 * DAY);
+        assert!(i.buffer.is_empty() && i.groups.is_empty() && i.bytes == 0);
+    }
+
+    #[test]
+    fn limits_each_tab() {
+        let mut i = inner(Limits { tab_max_messages: 3, ..Limits::default() });
+        i.push(1, &msg("#b"), 0);
         for _ in 0..5 {
-            inner.push(1, &ev, &live);
+            i.push(1, &msg("#A"), 0);
         }
-        inner.touch_client("a", 3);
-        inner.trim();
-        assert_eq!(inner.buffer.front().unwrap().seq, 4);
-        assert_eq!(inner.since(3).0.len(), 2);
-        assert!(!inner.since(0).1);
-        for _ in 0..BUFFER_MAX_EVENTS + 10 {
-            inner.push(1, &ev, &live);
+        for _ in 0..5 {
+            i.push(1, &EventKind::Join { channel: "#b".into(), nick: "carol".into(), own: false }, 0);
         }
-        assert_eq!(inner.buffer.len(), BUFFER_MAX_EVENTS);
-        assert!(inner.since(3).1, "a client behind the evicted events sees a gap");
+        assert_eq!(seqs(&i), [1, 4, 5, 6, 9, 10, 11], "joins don't push out messages");
+        assert_eq!(i.missed(0), [(1, "#a", 0)]);
+        assert!(i.missed(3).is_empty(), "this app instance had the deleted messages");
+        i.limits.tab_max_messages = 1;
+        i.cleanup(0);
+        assert_eq!(seqs(&i), [1, 6, 11]);
+        i.nets.get_mut(&1).unwrap().saved.clear();
+        i.cleanup(0);
+        assert!(i.deleted.is_empty(), "closed tabs are forgotten");
+    }
+
+    #[test]
+    fn limits_the_whole_buffer() {
+        let mut i = inner(Limits::default());
+        for n in 0..BUFFER_MAX_EVENTS + 10 {
+            i.push(1, &msg(&format!("nick{n}")), 0);
+        }
+        assert_eq!(i.buffer.len(), BUFFER_MAX_EVENTS);
+        assert_eq!(i.groups.len(), BUFFER_MAX_EVENTS);
+        i.remove_network(1);
+        assert!(i.buffer.is_empty() && i.groups.is_empty() && i.deleted.is_empty() && i.bytes == 0);
+        i.push(1, &msg("#a"), 0);
+        assert!(i.buffer.is_empty(), "nothing is kept for a removed network");
+    }
+
+    #[test]
+    fn state_only_events_are_not_buffered() {
+        let mut i = inner(Limits::default());
+        i.push(1, &EventKind::Names { channel: "#a".into(), members: vec![] }, 0);
+        assert!(i.buffer.is_empty());
+        i.ack(99);
+        assert_eq!(i.seen, 1, "an app can't acknowledge the future");
     }
 }

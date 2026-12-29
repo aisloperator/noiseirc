@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 use crate::api::{self, Ctx};
 use crate::bouncer::Bouncer;
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::http::{self, ReadError, Response};
 use crate::{acme, log, tls, ws};
 
@@ -47,7 +47,8 @@ pub async fn serve(
         tokio::spawn(manager.run(db.clone()));
     }
 
-    let bouncer = Bouncer::new(db.clone());
+    let bouncer = Bouncer::new(db.clone(), db.call(|c| db::load_limits(c)).await?);
+    tokio::spawn(bouncer.clone().run_cleanup());
     bouncer.start_saved().await?;
     let ctx = Arc::new(Ctx { db, bouncer: bouncer.clone() });
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);

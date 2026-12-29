@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
-use crate::bouncer::Bouncer;
+use crate::bouncer::{Bouncer, Ev, Limits, UserHub};
 use crate::config::{MIN_PASSWORD_LEN, valid_username};
 use crate::db::{self, Db, NetworkInput, User};
 use crate::http::{Request, Response};
@@ -116,6 +116,14 @@ async fn api(ctx: &Arc<Ctx>, req: &Request) -> ApiResult {
         ("POST", ["users"]) => create_user(ctx, req).await,
         ("PUT", ["users", u]) => update_user(ctx, req, &user, id(u)?).await,
         ("DELETE", ["users", u]) => delete_user(ctx, &user, id(u)?).await,
+        (_, ["settings"]) if !user.is_admin => Err(err(403, "administrators only")),
+        ("GET", ["settings"]) => Ok(Response::json(200, &ctx.bouncer.limits())),
+        ("PUT", ["settings"]) => {
+            let limits: Limits = body(req)?;
+            limits.validate().map_err(|e| err(400, e))?;
+            ctx.bouncer.set_limits(limits).await?;
+            Ok(Response::json(200, &limits))
+        }
         _ => Err(err(404, "not found")),
     }
 }
@@ -344,12 +352,13 @@ async fn delete_user(ctx: &Arc<Ctx>, me: &User, id: i64) -> ApiResult {
 // ---------------------------------------------------------------------------------------------
 // The bouncer WebSocket.
 //
-// The app sends `{"type":"hello","token":…,"since":<last seq seen>,"epoch":…,"client":<id>}`
-// first.  The server answers with `{"type":"state",…}` (everything currently known), then every
-// buffered event after `since`, then live events.  The app sends `{"type":"ack","seq":…}` as it
-// stores events, which lets the server drop them, and `{"type":"input","net":…,"target":…,
-// "text":…}` for what the user types.  It sends `{"type":"ping"}` to check that the connection still
-// works, which the server answers with `{"type":"pong"}`.
+// The app sends `{"type":"hello","token":…,"since":<last seq seen>,"epoch":…}` first.  The server
+// answers with `{"type":"state",…}` (everything currently known), then every buffered event after
+// `since`, then `{"type":"replayed","seq":…}`, then live events.  The app sends
+// `{"type":"ack","seq":…}` as it stores events, which lets the server delete them sooner, and
+// `{"type":"input","net":…,"target":…,"text":…}` for what the user types.  It sends
+// `{"type":"ping"}` to check that the connection still works, which the server answers with
+// `{"type":"pong"}`.
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -360,8 +369,6 @@ enum ClientMsg {
         since: u64,
         #[serde(default)]
         epoch: String,
-        #[serde(default)]
-        client: String,
     },
     Ack {
         seq: u64,
@@ -440,9 +447,29 @@ fn text(s: impl Into<Arc<str>>) -> Out {
     Out::Text(s.into())
 }
 
+/// Sends the current state and the buffered events after `since`.  Returns the feed of live events
+/// and the sequence number it starts after, or `None` if the connection is closed.
+async fn sync(
+    hub: &UserHub,
+    out: &mpsc::Sender<Out>,
+    since: u64,
+    user: &User,
+    gap: bool,
+    new: bool,
+) -> Option<(broadcast::Receiver<Arc<Ev>>, u64)> {
+    let a = hub.attach(since, user, gap, new);
+    out.send(text(a.state)).await.ok()?;
+    for ev in a.replay {
+        out.send(Out::Text(ev.json.clone())).await.ok()?;
+    }
+    // Not every event is buffered, so say how far this got.
+    out.send(text(json!({ "type": "replayed", "seq": a.last_seq }).to_string())).await.ok()?;
+    Some((a.rx, a.last_seq))
+}
+
 async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc::Receiver<String>) {
     let Ok(Some(first)) = timeout(Duration::from_secs(20), input.recv()).await else { return };
-    let Ok(ClientMsg::Hello { token, since, epoch, client }) = serde_json::from_str(&first) else {
+    let Ok(ClientMsg::Hello { token, since, epoch }) = serde_json::from_str(&first) else {
         let _ = out.send(text(r#"{"type":"error","message":"expected hello"}"#)).await;
         return;
     };
@@ -464,23 +491,12 @@ async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc:
             return;
         }
     };
-    let client: String = if client.is_empty() { auth::hex(&auth::random_bytes::<8>()) } else { client.chars().take(64).collect() };
     // Sequence numbers from an earlier server run mean nothing now: replay everything buffered.
     let same_epoch = epoch == hub.epoch;
     let since = if same_epoch { since } else { 0 };
-    let gap = !same_epoch && !epoch.is_empty();
-    let mut a = hub.attach(&client, since, &user, gap);
-    if out.send(text(a.state.as_str())).await.is_err() {
-        return;
-    }
-    let mut last = since;
-    for ev in a.replay.drain(..) {
-        last = ev.seq;
-        if out.send(Out::Text(ev.json.clone())).await.is_err() {
-            return;
-        }
-    }
-    last = last.max(a.last_seq);
+    let new = epoch.is_empty();
+    hub.ack(since);
+    let Some((mut rx, mut last)) = sync(&hub, out, since, &user, !same_epoch && !new, new).await else { return };
 
     let mut ping = tokio::time::interval(WS_PING_INTERVAL);
     ping.tick().await;
@@ -489,7 +505,7 @@ async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc:
             m = input.recv() => {
                 let Some(m) = m else { break };
                 match serde_json::from_str::<ClientMsg>(&m) {
-                    Ok(ClientMsg::Ack { seq }) => hub.ack(&client, seq),
+                    Ok(ClientMsg::Ack { seq }) => hub.ack(seq),
                     Ok(ClientMsg::Input { net, target, text: t }) => {
                         if let Err(e) = ctx.bouncer.input(&hub, net, &target, &t).await {
                             let msg = json!({ "type": "error", "net": net, "target": target, "message": e });
@@ -507,7 +523,7 @@ async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc:
                     Ok(ClientMsg::Hello { .. }) | Err(_) => {}
                 }
             }
-            ev = a.rx.recv() => match ev {
+            ev = rx.recv() => match ev {
                 Ok(ev) => {
                     if ev.seq > last {
                         last = ev.seq;
@@ -517,16 +533,11 @@ async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc:
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Fell behind the live feed: catch up from the buffer instead.
-                    let (evs, gap) = hub.events_since(last);
-                    if gap && out.send(text(r#"{"type":"gap"}"#)).await.is_err() {
-                        break;
-                    }
-                    for ev in evs {
-                        last = ev.seq;
-                        if out.send(Out::Text(ev.json.clone())).await.is_err() {
-                            return;
-                        }
+                    // Fell behind the live feed, and not everything is buffered: start over from the
+                    // current state.
+                    match sync(&hub, out, last, &user, false, false).await {
+                        Some(r) => (rx, last) = r,
+                        None => return,
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
