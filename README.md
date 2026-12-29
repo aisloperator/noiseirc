@@ -139,6 +139,8 @@ When messages were deleted before a device got them, the app shows "…some mess
 
 The app opens a WebSocket to `/api/ws` and sends `{"type":"hello","token":…,"since":N,"epoch":…}`, where `since` is the last event sequence number it has stored.  The server answers with a `state` snapshot (networks, connection status, joined channels with topics and members, and open private chats), replays every buffered event after `since`, sends `{"type":"replayed","seq":N}`, and then sends events live.  The app acknowledges what it has stored with `{"type":"ack","seq":N}`.  When it has heard nothing for a while, it sends `{"type":"ping"}`, and if the server doesn't answer with `{"type":"pong"}` in time, it reconnects.  The `state` lists the tabs where the app missed messages in `missed`, and has `gap` set if the server restarted since the app last connected, which loses all buffered messages.
 
+The app's copy of topics, members, nicks and connection status always comes from the latest `state`, plus the live events after it; replayed events only add lines to tabs.  So it is right again after every reconnect, whatever the app missed.  Live events have consecutive sequence numbers: if one is skipped, or the app fails to process one, the app reconnects to get the `state` again.  If a connection falls too far behind, the server sends a new `state` by itself.
+
 The HTTP API (all except login take `Authorization: Bearer <token>`):
 
 | Method and path | Purpose |

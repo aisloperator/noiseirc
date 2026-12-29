@@ -46,7 +46,8 @@ const S = {
   user: store.get('user', null),
   epoch: store.get('epoch', ''),
   seq: store.get('seq', 0),
-  stateSeq: 0,
+  stateSeq: 0,                      // the state snapshot includes events up to this one
+  liveSeq: 0,                       // the last event applied to the state
   nets: store.get('nets', {}),      // id -> {id, name, status, nick, error, channels: {lc: {...}}, queries: []}
   logs: store.get('logs', {}),      // tab key -> [{t, k, f, x, o, m}]
   unread: {},                       // tab key -> {n, mention}
@@ -242,11 +243,28 @@ function memberList(net, channel) {
   return c ? c.members : null;
 }
 
+/** Deletes what is stored about networks that are gone, maybe removed while this app was away. */
+function forgetRemovedNetworks() {
+  for (const o of [S.logs, S.unread]) for (const k of Object.keys(o)) if (!S.nets[k.split('/')[0]]) delete o[k];
+}
+
+/**
+ * The state (topics, members, nicks and so on) may be wrong: reconnects, which gets all of it again,
+ * and the events after S.seq.  The delay before reconnecting keeps a repeated problem from
+ * overloading anything.
+ */
+function resync(why) {
+  console.warn(`Getting the state again: ${why}`);
+  disconnected();
+}
+
 /** Applies a bouncer event.  Replayed events (already reflected in the state snapshot) only log. */
 function onEvent(ev) {
+  const live = ev.seq > S.stateSeq;
+  if (live && ev.seq > S.liveSeq + 1) { resync(`event ${ev.seq} came after ${S.liveSeq}`); return; }
   if (ev.seq <= S.seq) return; // already seen
   S.seq = ev.seq;
-  const live = ev.seq > S.stateSeq;
+  if (live) S.liveSeq = ev.seq;
   const net = S.nets[ev.net];
   const me = net ? net.nick : '';
   switch (ev.type) {
@@ -328,7 +346,7 @@ function onEvent(ev) {
     case 'network_removed':
       if (live) {
         delete S.nets[ev.net];
-        for (const k of Object.keys(S.logs)) if (k === `${ev.net}` || k.startsWith(`${ev.net}/`)) delete S.logs[k];
+        forgetRemovedNetworks();
       }
       break;
   }
@@ -336,7 +354,7 @@ function onEvent(ev) {
     if (!tabs().some(t => t.key === S.active)) S.active = tabs()[0]?.key ?? null;
     renderTabs(); renderTopic(); renderEntry();
     if (ev.type === 'network_removed') renderMessages();
-    if (S.menuOpen) renderMenu();
+    refreshPanel();
   }
   ackSoon();
   saveSoon();
@@ -348,16 +366,17 @@ function onServerMessage(m) {
       S.online = true;
       S.retry = 0;
       if (m.epoch !== S.epoch) { S.epoch = m.epoch; S.seq = 0; }
-      S.stateSeq = m.seq;
+      S.stateSeq = S.liveSeq = m.seq;
       S.user = m.user;
       store.set('user', m.user);
       S.nets = {};
       for (const n of m.networks) S.nets[n.id] = netFromState(n);
+      forgetRemovedNetworks();
       if (m.gap) for (const id of Object.keys(S.nets)) addLine(tabKey(id), { k: 'info', x: 'Some messages from while you were away may be missing.' });
       for (const t of m.missed) addToTarget(t.net, t.target, { k: 'info', x: '…some messages were missed…' }, t.ts);
       if (!tabs().some(t => t.key === S.active)) S.active = tabs()[0]?.key ?? null;
       render();
-      if (S.menuOpen) renderMenu();
+      refreshPanel();
       // Events up to m.seq are replayed next and only logged; S.seq catches up as they arrive.
       if (S.seq > m.seq) S.seq = 0;
       break;
@@ -375,7 +394,9 @@ function onServerMessage(m) {
       break;
     }
     default:
-      if (typeof m.seq === 'number') onEvent(m);
+      if (typeof m.seq === 'number') {
+        try { onEvent(m); } catch (err) { console.error(err); resync(`event ${m.seq} failed`); }
+      }
   }
 }
 
@@ -501,6 +522,7 @@ function logout() {
 function openPanel(content, { center = false } = {}) {
   const ov = $('#overlay');
   ov.classList.toggle('center', center);
+  S.membersOpen = false;
   $('#panel').replaceChildren(...[content].flat(Infinity).filter(x => x !== null && x !== undefined && x !== false));
   ov.hidden = false;
 }
@@ -508,6 +530,18 @@ function openPanel(content, { center = false } = {}) {
 function closePanel() {
   $('#overlay').hidden = true;
   S.menuOpen = false;
+  S.membersOpen = false;
+}
+
+/** Shows the current state in the open panel, if it is one that shows state. */
+function refreshPanel() {
+  if (S.menuOpen) {
+    renderMenu();
+  } else if (S.membersOpen) {
+    const top = $('#panel').scrollTop;
+    showMembers();
+    $('#panel').scrollTop = top;
+  }
 }
 
 $('#overlay').addEventListener('click', e => { if (e.target.id === 'overlay' && S.token) closePanel(); });
@@ -705,7 +739,7 @@ async function showSettings() {
 function showMembers() {
   const a = activeTab();
   const c = a && a.kind === 'chan' && S.nets[a.net]?.channels[lower(a.target)];
-  if (!c) return;
+  if (!c) { if (S.membersOpen) closePanel(); return; }
   const rank = m => '~&@%+'.indexOf(m[0]) + 1 || 9;
   const members = [...c.members].sort((x, y) => rank(x) - rank(y) || (lower(bare(x)) < lower(bare(y)) ? -1 : 1));
   openPanel([
@@ -715,6 +749,7 @@ function showMembers() {
     h('div', { class: 'members' }, members.map(m => h('div', {}, m))),
     h('button', { class: 'btn wide', onclick: closePanel }, 'Close'),
   ]);
+  S.membersOpen = true;
 }
 
 // ---------------------------------------------------------------------------------------------
