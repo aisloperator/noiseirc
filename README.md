@@ -139,6 +139,8 @@ Administrators can change the two named numbers in the app, under ☰ → **Serv
 
 When messages were deleted before a device got them, the app shows "…some messages were missed…" in that tab.
 
+Administrators can also see everything that the server has about their own account, to look into problems with syncing or with how long messages are kept: ☰ → **Debug information**.  It has the account's sessions, networks, channels and private chats, the live IRC state, and every buffered message and event.  It leaves out passwords, channel keys and session tokens, and has nothing about other users' accounts.
+
 ## How the app talks to the bouncer
 
 The app opens a WebSocket to `/api/ws` and sends `{"type":"hello","token":…,"since":N,"epoch":…}`, where `since` is the last event sequence number it has stored.  The server answers with a `state` snapshot (networks, connection status, joined channels with topics and members, and open private chats), replays every buffered event after `since`, sends `{"type":"replayed","seq":N}`, and then sends events live.  The app acknowledges what it has stored with `{"type":"ack","seq":N}`.  When it has heard nothing for a while, it sends `{"type":"ping"}`, and if the server doesn't answer with `{"type":"pong"}` in time, it reconnects.  The `state` lists the tabs where the app missed messages in `missed`, and has `gap` set if the server restarted since the app last connected, which loses all buffered messages.  Each network's `opened` has the time that each channel's and private chat's tab was opened; the app deletes any older lines that it has for that tab, because they are from before it was closed and opened again.  The state's `client_version` is the version of the app that the server has, so that the app can offer to update itself.
@@ -160,6 +162,7 @@ The HTTP API (all except login take `Authorization: Bearer <token>`):
 | `POST /api/networks/{id}/connect`, `/disconnect` | Connect or disconnect |
 | `GET, POST /api/users`, `PUT, DELETE /api/users/{id}` | Manage users (administrators only) |
 | `GET, PUT /api/settings` | `{message_max_days, tab_max_messages}` (administrators only) |
+| `GET /api/debug` | Everything the server has about the current user, as plain text (administrators only) |
 
 ## Development
 

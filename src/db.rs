@@ -276,6 +276,10 @@ pub fn get_user(c: &Connection, id: i64) -> rusqlite::Result<Option<User>> {
         .optional()
 }
 
+pub fn user_created_at(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row("SELECT created_at FROM users WHERE id = ?1", [id], |r| r.get(0))
+}
+
 /// Returns the user and stored password hash for a username.
 pub fn user_login(c: &Connection, username: &str) -> rusqlite::Result<Option<(User, String)>> {
     c.query_row(
@@ -354,6 +358,23 @@ pub fn session_user(c: &Connection, token_hash: &str) -> rusqlite::Result<Option
         )?;
     }
     Ok(user)
+}
+
+pub struct Session {
+    pub created_at: i64,
+    pub last_used_at: i64,
+    /// Whether this is the session that is asking.
+    pub current: bool,
+}
+
+pub fn list_sessions(c: &Connection, user_id: i64, current: &str) -> rusqlite::Result<Vec<Session>> {
+    let mut st = c.prepare(
+        "SELECT created_at, last_used_at, token_hash = ?2 FROM sessions WHERE user_id = ?1 ORDER BY created_at",
+    )?;
+    st.query_map(params![user_id, current], |r| {
+        Ok(Session { created_at: r.get(0)?, last_used_at: r.get(1)?, current: r.get(2)? })
+    })?
+    .collect()
 }
 
 pub fn delete_session(c: &Connection, token_hash: &str) -> rusqlite::Result<()> {

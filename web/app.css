@@ -101,5 +101,7 @@ input.field { width: 100%; padding: .5rem; border: 1px solid var(--line); border
 .server-row .port { width: 5rem; }
 .actions { display: flex; gap: .5rem; margin-top: 1rem; flex-wrap: wrap; }
 .msg-error { color: var(--error); margin: .5rem 0; }
+#panel:has(.debug) { width: min(70rem, 100vw); }
+.debug { font-size: .8rem; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .members { columns: 2; }
 .members div { padding: .15rem 0; }

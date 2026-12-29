@@ -6,6 +6,8 @@
 //! a buffer for a limited time (see [`Limits`]).  An app that reconnects says the last sequence
 //! number it saw, and gets the live state and the buffered events after that.
 
+mod debug;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -879,6 +881,38 @@ impl Bouncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn debug_dump_is_only_about_the_user_and_has_no_secrets() {
+        let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let mut ids = Vec::new();
+        for name in ["alice", "mallory"] {
+            let uid = db::create_user(&c, name, &format!("{name}-login-hash"), true).unwrap();
+            db::create_session(&c, &format!("{name}-token-hash"), uid).unwrap();
+            let n: db::NetworkInput = serde_json::from_value(json!({
+                "name": format!("{name}-net"), "nick": name, "password": format!("{name}-irc-secret"),
+                "servers": [{ "host": "irc.example.com", "port": 6697 }],
+            }))
+            .unwrap();
+            let net = db::create_network(&mut c, uid, &n).unwrap();
+            db::add_channel(&c, net, &format!("#{name}-chan"), &format!("{name}-key-secret")).unwrap();
+            ids.push((uid, net));
+        }
+        let user = db::get_user(&c, ids[0].0).unwrap().unwrap();
+        let b = Bouncer::new(Db::new(c), Limits::default());
+        for (i, (uid, net)) in ids.iter().enumerate() {
+            let hub = b.hub(*uid).await.unwrap();
+            hub.emit(*net, EventKind::QueryOpen { nick: "bob".into() });
+            hub.emit(*net, EventKind::Message { target: "bob".into(), from: "bob".into(), text: format!("text-{i}\u{1b}"), kind: MsgKind::Privmsg, own: false });
+        }
+        let dump = b.debug_dump(&user, "alice-token-hash".into()).await.unwrap();
+        for s in ["\"alice\"", "alice-net", "#alice-chan", "irc.example.com", "text-0\\u001b", "<- this one", "key: set (not shown)", "(not received) message"] {
+            assert!(dump.contains(s), "{s} should be in: {dump}");
+        }
+        for s in ["mallory", "text-1", "secret", "hash"] {
+            assert!(!dump.contains(s), "{s} should not be in: {dump}");
+        }
+    }
 
     fn net() -> NetState {
         let n = db::Network {

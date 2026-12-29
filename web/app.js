@@ -5,7 +5,7 @@
 // The server version in which the app last changed.  Set this to the next release's version when
 // changing any of the app's files (everything in web/ except the greeting page).  The server reads
 // it from here, and tells apps that are still running another version.
-const CLIENT_VERSION = '0.4.0';
+const CLIENT_VERSION = '0.5.0';
 
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
@@ -577,7 +577,8 @@ async function api(method, path, body) {
     headers: { Authorization: 'Bearer ' + S.token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
-  const j = await r.json().catch(() => ({}));
+  const isText = r.headers.get('Content-Type')?.startsWith('text/plain');
+  const j = isText ? await r.text() : await r.json().catch(() => ({}));
   if (r.status === 401 && path !== 'login') { logout(); throw new Error('Please log in again.'); }
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -668,6 +669,7 @@ function renderMenu() {
     h('h3', {}, 'Account'),
     S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showUsers }, 'Users') : null,
     S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showSettings }, 'Server settings') : null,
+    S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showDebug }, 'Debug information') : null,
     h('button', { class: 'btn wide', onclick: changePassword }, 'Change password'),
     h('button', { class: 'btn wide danger', onclick: () => { closePanel(); logout(); } }, 'Log out'),
   ]);
@@ -812,6 +814,26 @@ async function showSettings() {
   h('label', {}, 'Messages to keep for each tab of each user'), count,
   error,
   h('div', { class: 'actions' }, h('button', { class: 'btn primary' }, 'Save'), h('button', { type: 'button', class: 'btn', onclick: renderMenu }, 'Cancel'))));
+}
+
+async function showDebug() {
+  S.menuOpen = false;
+  let text;
+  try { text = await api('GET', 'debug'); } catch (err) { alert(err.message); return; }
+  const copy = h('button', {
+    class: 'btn primary',
+    onclick: async () => {
+      try { await navigator.clipboard.writeText(text); copy.textContent = 'Copied'; } catch { alert('Could not copy.'); }
+    },
+  }, 'Copy');
+  openPanel([
+    h('h2', {}, 'Debug information'),
+    h('p', {}, 'Everything the server has about your account, except passwords. It includes private messages, so be careful where you share it.'),
+    h('div', { class: 'actions' }, copy,
+      h('button', { class: 'btn', onclick: showDebug }, 'Refresh'),
+      h('button', { class: 'btn', onclick: renderMenu }, 'Back')),
+    h('pre', { class: 'debug' }, text),
+  ]);
 }
 
 function showMembers() {

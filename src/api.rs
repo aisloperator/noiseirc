@@ -116,6 +116,11 @@ async fn api(ctx: &Arc<Ctx>, req: &Request) -> ApiResult {
         ("POST", ["users"]) => create_user(ctx, req).await,
         ("PUT", ["users", u]) => update_user(ctx, req, &user, id(u)?).await,
         ("DELETE", ["users", u]) => delete_user(ctx, &user, id(u)?).await,
+        (_, ["debug"]) if !user.is_admin => Err(err(403, "administrators only")),
+        ("GET", ["debug"]) => {
+            let dump = ctx.bouncer.debug_dump(&user, token_hash).await?;
+            Ok(Response::new(200, "text/plain; charset=utf-8", dump).header("Cache-Control", "no-store"))
+        }
         (_, ["settings"]) if !user.is_admin => Err(err(403, "administrators only")),
         ("GET", ["settings"]) => Ok(Response::json(200, &ctx.bouncer.limits())),
         ("PUT", ["settings"]) => {
