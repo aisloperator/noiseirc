@@ -477,7 +477,7 @@ impl UserHub {
             .collect();
         let state = json!({
             "type": "state", "epoch": self.epoch, "seq": last_seq, "gap": gap, "missed": missed,
-            "user": user, "networks": networks,
+            "user": user, "networks": networks, "client_version": crate::static_files::client_version(),
         });
         Attach { rx, state: state.to_string(), replay, last_seq }
     }

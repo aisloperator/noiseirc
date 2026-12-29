@@ -2,6 +2,11 @@
 // will be iterated on heavily.
 'use strict';
 
+// The server version in which the app last changed.  Set this to the next release's version when
+// changing any of the app's files (everything in web/ except the greeting page).  The server reads
+// it from here, and tells apps that are still running another version.
+const CLIENT_VERSION = '0.4.0';
+
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
 
@@ -78,17 +83,20 @@ function tabs() {
 
 const activeTab = () => tabs().find(t => t.key === S.active) || tabs()[0] || null;
 
+function saveNow() {
+  clearTimeout(S.saveTimer);
+  const logs = {};
+  for (const [k, v] of Object.entries(S.logs)) logs[k] = v.slice(-SAVED_LINES);
+  store.set('logs', logs);
+  store.set('nets', S.nets);
+  store.set('seq', S.seq);
+  store.set('epoch', S.epoch);
+  store.set('active', S.active);
+}
+
 function saveSoon() {
   clearTimeout(S.saveTimer);
-  S.saveTimer = setTimeout(() => {
-    const logs = {};
-    for (const [k, v] of Object.entries(S.logs)) logs[k] = v.slice(-SAVED_LINES);
-    store.set('logs', logs);
-    store.set('nets', S.nets);
-    store.set('seq', S.seq);
-    store.set('epoch', S.epoch);
-    store.set('active', S.active);
-  }, 1000);
+  S.saveTimer = setTimeout(saveNow, 1000);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -372,6 +380,7 @@ function onServerMessage(m) {
       S.nets = {};
       for (const n of m.networks) S.nets[n.id] = netFromState(n);
       forgetRemovedNetworks();
+      offerUpdate(m.client_version);
       if (m.gap) for (const id of Object.keys(S.nets)) addLine(tabKey(id), { k: 'info', x: 'Some messages from while you were away may be missing.' });
       for (const t of m.missed) addToTarget(t.net, t.target, { k: 'info', x: '…some messages were missed…' }, t.ts);
       if (!tabs().some(t => t.key === S.active)) S.active = tabs()[0]?.key ?? null;
@@ -398,6 +407,53 @@ function onServerMessage(m) {
         try { onEvent(m); } catch (err) { console.error(err); resync(`event ${m.seq} failed`); }
       }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Updating the app
+
+/** Shows or hides the update bar, given the version of the app that the server has. */
+function offerUpdate(version) {
+  $('#update').hidden = version === CLIENT_VERSION || version === S.updateDismissed;
+  $('#update-text').textContent = 'A new version of the app is available.';
+  S.updateVersion = version;
+}
+
+/** Has the service worker store the server's current app files.  False if that didn't work. */
+function fetchNewVersion() {
+  const sw = navigator.serviceWorker?.controller;
+  if (!sw) return Promise.resolve(true); // Nothing is stored, so reloading gets them.
+  return new Promise(resolve => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = e => resolve(e.data);
+    sw.postMessage('update', [ch.port2]);
+    setTimeout(() => resolve(false), 30000);
+  });
+}
+
+$('#update-btn').addEventListener('click', async () => {
+  const btn = $('#update-btn');
+  btn.disabled = true;
+  $('#update-text').textContent = 'Updating…';
+  const ok = await fetchNewVersion();
+  btn.disabled = false;
+  if (!ok) { $('#update-text').textContent = 'Could not get the new version.'; return; }
+  saveNow();
+  try { sessionStorage.setItem('noiseirc.draft', $('#input').value); } catch { /* unavailable */ }
+  location.reload();
+});
+
+$('#update-close').addEventListener('click', () => {
+  S.updateDismissed = S.updateVersion; // Until the app is opened again.
+  $('#update').hidden = true;
+});
+
+/** Brings back what was being typed when the app was updated. */
+function restoreDraft() {
+  try {
+    $('#input').value = sessionStorage.getItem('noiseirc.draft') || '';
+    sessionStorage.removeItem('noiseirc.draft');
+  } catch { /* unavailable */ }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -786,5 +842,6 @@ $('#entry').addEventListener('submit', e => {
 // Start
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { scope: '/app' }).catch(() => {});
+restoreDraft();
 render();
 if (S.token) connect(); else showLogin();

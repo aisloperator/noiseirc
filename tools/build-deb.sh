@@ -46,6 +46,22 @@ if [ "$toml_version" != "$version" ]; then
     exit 1
 fi
 
+# The app's version must be the server version in which the app last changed.
+client_version() { git -C "$repo" show "$1:web/app.js" | sed -n "s/^const CLIENT_VERSION = '\(.*\)';/\1/p"; }
+client=$(client_version "$tag")
+if [ -n "$client" ]; then # Tags before 0.4.0 don't have one.
+    previous=$(git -C "$repo" describe --tags --abbrev=0 "$tag^")
+    if git -C "$repo" diff --quiet "$previous" "$tag" -- web ':!web/index.html' ':!web/site.css'; then
+        expected=$(client_version "$previous")
+    else
+        expected=$version
+    fi
+    if [ "$client" != "$expected" ]; then
+        echo "$tag: CLIENT_VERSION in web/app.js is $client, but should be $expected" >&2
+        exit 1
+    fi
+fi
+
 # Keep this machine's paths out of the binary (panic messages include them).
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export RUSTFLAGS="--remap-path-prefix=$src=/noiseirc --remap-path-prefix=$cargo_home=/cargo"

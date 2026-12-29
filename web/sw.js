@@ -30,3 +30,12 @@ self.addEventListener('fetch', e => {
     try { return await Promise.race([fromNet, slow]); } catch { return cached; }
   })());
 });
+
+// The app asks for this before it reloads to update itself.  The normal fallback to the cache on a
+// slow network would bring back the old version, so store the new one first: all of it, or nothing.
+self.addEventListener('message', e => {
+  if (e.data !== 'update') return;
+  e.waitUntil(caches.open(CACHE)
+    .then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' }))))
+    .then(() => e.ports[0].postMessage(true), () => e.ports[0].postMessage(false)));
+});

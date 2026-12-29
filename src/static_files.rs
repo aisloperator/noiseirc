@@ -47,6 +47,17 @@ fn etags() -> &'static Vec<String> {
     })
 }
 
+/// The version of the app compiled into this server, which is the server version in which the app
+/// last changed.  Its only definition is the one in `app.js`.
+pub fn client_version() -> &'static str {
+    const APP_JS: &str = include_str!("../web/app.js");
+    static VERSION: OnceLock<&str> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let after = APP_JS.split_once("\nconst CLIENT_VERSION = '").map_or("", |(_, s)| s);
+        after.split_once('\'').map_or("", |(v, _)| v)
+    })
+}
+
 /// Serves a static file for a GET or HEAD request, if `path` names one.
 pub fn serve(path: &str, if_none_match: Option<&str>) -> Option<Response> {
     let i = FILES.iter().position(|f| f.paths.contains(&path))?;
@@ -61,4 +72,13 @@ pub fn serve(path: &str, if_none_match: Option<&str>) -> Option<Response> {
         r = r.header("Content-Security-Policy", CSP);
     }
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_client_version() {
+        let parts: Vec<_> = super::client_version().split('.').map(str::parse::<u32>).collect();
+        assert!(parts.len() == 3 && parts.iter().all(Result::is_ok), "{:?}", super::client_version());
+    }
 }
