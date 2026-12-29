@@ -139,6 +139,9 @@ pub struct NetState {
     pub saved: Vec<String>,
     /// Open private chats (mirrors the database).
     pub queries: Vec<String>,
+    /// When each channel's or private chat's tab was opened, by lowercase target (mirrors the
+    /// database).  An app deletes what it has from before then, which was in an earlier tab.
+    opened: HashMap<String, i64>,
     task: Option<(u64, mpsc::UnboundedSender<NetCmd>)>,
 }
 
@@ -182,6 +185,7 @@ fn apply(net: &mut NetState, kind: &mut EventKind) {
                 );
                 if !contains_ci(&net.saved, channel) {
                     net.saved.push(channel.clone());
+                    net.opened.insert(lower(channel), now_ms());
                 }
             } else if let Some(c) = net.channels.get_mut(&lower(channel)) {
                 c.members.push(nick.clone());
@@ -191,6 +195,7 @@ fn apply(net: &mut NetState, kind: &mut EventKind) {
             if *own {
                 net.channels.remove(&lower(channel));
                 remove_ci(&mut net.saved, channel);
+                net.opened.remove(&lower(channel));
             } else if let Some(c) = net.channels.get_mut(&lower(channel)) {
                 let l = lower(nick);
                 c.members.retain(|m| lower(strip_prefix(m)) != l);
@@ -253,9 +258,13 @@ fn apply(net: &mut NetState, kind: &mut EventKind) {
         EventKind::QueryOpen { nick } => {
             if !contains_ci(&net.queries, nick) {
                 net.queries.push(nick.clone());
+                net.opened.insert(lower(nick), now_ms());
             }
         }
-        EventKind::QueryClose { nick } => remove_ci(&mut net.queries, nick),
+        EventKind::QueryClose { nick } => {
+            remove_ci(&mut net.queries, nick);
+            net.opened.remove(&lower(nick));
+        }
         EventKind::NetworkUpdated { name } => net.name = name.clone(),
         _ => {}
     }
@@ -270,9 +279,21 @@ struct Group {
     message: bool,
 }
 
+/// The tab that an event closes, if any.
+fn closes(kind: &EventKind) -> Option<&str> {
+    match kind {
+        EventKind::Part { channel, own: true, .. } => Some(channel),
+        EventKind::QueryClose { nick } => Some(nick),
+        _ => None,
+    }
+}
+
 /// The group to buffer an event in.  `None` for events that only change the live state, which an app
 /// gets whole when it connects.
 fn group(net: i64, kind: &EventKind) -> Option<Group> {
+    if closes(kind).is_some() {
+        return None;
+    }
     let (tab, message) = match kind {
         EventKind::Message { target, .. } => (lower(target), true),
         EventKind::Info { target, .. } => (lower(target), false),
@@ -335,6 +356,9 @@ impl Inner {
         self.next_seq += 1;
         let json = serde_json::to_string(&EventOut { seq, ts: now, net, kind }).unwrap_or_default();
         let ev = Arc::new(Ev { seq, json: json.into() });
+        if let Some(target) = closes(kind) {
+            self.forget_tab(net, &lower(target));
+        }
         // A removed network can still have some last events, which aren't worth keeping.
         if let Some(group) = group(net, kind).filter(|_| self.nets.contains_key(&net)) {
             self.bytes += ev.json.len();
@@ -400,6 +424,17 @@ impl Inner {
                 tab.is_empty() || n.channels.contains_key(tab) || contains_ci(&n.saved, tab) || contains_ci(&n.queries, tab)
             })
         });
+    }
+
+    /// Deletes everything buffered for a closed tab, given its lowercase target.
+    fn forget_tab(&mut self, net: i64, tab: &str) {
+        for message in [true, false] {
+            let group = Group { net, tab: tab.to_string(), message };
+            for seq in self.groups.get(&group).cloned().unwrap_or_default() {
+                self.delete(seq);
+            }
+        }
+        self.deleted.remove(&(net, tab.to_string()));
     }
 
     fn remove_network(&mut self, net: i64) {
@@ -487,7 +522,7 @@ impl UserHub {
                 }));
                 json!({
                     "id": id, "name": n.name, "status": n.status, "nick": n.nick, "error": n.error,
-                    "channels": channels, "queries": n.queries,
+                    "channels": channels, "queries": n.queries, "opened": n.opened,
                 })
             })
             .collect();
@@ -614,6 +649,7 @@ fn net_state(n: &db::Network, saved: Vec<String>, queries: Vec<String>) -> NetSt
         channels: BTreeMap::new(),
         saved,
         queries,
+        opened: HashMap::new(),
         task: None,
     }
 }
@@ -662,9 +698,14 @@ impl Bouncer {
             .call(move |c| {
                 let mut out = Vec::new();
                 for n in db::list_networks(c, user_id)? {
-                    let saved = db::list_channels(c, n.id)?.into_iter().map(|(name, _)| name).collect();
-                    let queries = db::list_queries(c, n.id)?;
-                    out.push((n.id, net_state(&n, saved, queries)));
+                    let mut opened = HashMap::new();
+                    let mut tab = |target: String, at| {
+                        opened.insert(lower(&target), at);
+                        target
+                    };
+                    let saved = db::list_channels(c, n.id)?.into_iter().map(|(name, _, at)| tab(name, at)).collect();
+                    let queries = db::list_queries(c, n.id)?.into_iter().map(|(nick, at)| tab(nick, at)).collect();
+                    out.push((n.id, NetState { opened, ..net_state(&n, saved, queries) }));
                 }
                 Ok(out)
             })
@@ -955,6 +996,42 @@ mod tests {
         i.nets.get_mut(&1).unwrap().saved.clear();
         i.cleanup(0);
         assert!(i.deleted.is_empty(), "closed tabs are forgotten");
+    }
+
+    #[test]
+    fn closing_a_tab_deletes_its_events() {
+        let part = |own| EventKind::Part { channel: "#A".into(), nick: "x".into(), reason: String::new(), own };
+        let mut i = inner(Limits { tab_max_messages: 1, ..Limits::default() });
+        i.push(1, &msg("#a"), 0);
+        i.push(1, &msg("#a"), 0);
+        i.push(1, &msg("#b"), 0);
+        i.push(1, &msg("Bob"), 0);
+        i.push(1, &part(false), 0);
+        assert_eq!(seqs(&i), [2, 3, 4, 5]);
+        i.push(1, &part(true), 0);
+        assert_eq!(seqs(&i), [3, 4]);
+        assert!(i.missed(0).is_empty(), "nothing was missed in a closed tab");
+        i.push(1, &EventKind::QueryClose { nick: "bob".into() }, 0);
+        assert_eq!(seqs(&i), [3]);
+        i.push(1, &msg("#a"), 0);
+        assert_eq!(seqs(&i), [3, 8], "a tab opened again starts empty");
+    }
+
+    #[test]
+    fn remembers_when_tabs_were_opened() {
+        let join = || EventKind::Join { channel: "#A".into(), nick: "me".into(), own: true };
+        let mut n = net();
+        apply(&mut n, &mut join());
+        assert!(n.opened["#a"] > 0);
+        n.opened.insert("#a".into(), 5);
+        apply(&mut n, &mut join());
+        assert_eq!(n.opened["#a"], 5, "rejoining after a disconnection keeps the tab");
+        apply(&mut n, &mut EventKind::Part { channel: "#a".into(), nick: "me".into(), reason: String::new(), own: true });
+        assert!(n.opened.is_empty());
+        apply(&mut n, &mut EventKind::QueryOpen { nick: "Bob".into() });
+        assert!(n.opened["bob"] > 0);
+        apply(&mut n, &mut EventKind::QueryClose { nick: "bob".into() });
+        assert!(n.opened.is_empty());
     }
 
     #[test]

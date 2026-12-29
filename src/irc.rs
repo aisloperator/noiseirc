@@ -383,7 +383,7 @@ impl<W: AsyncWrite + Unpin> Conn<W> {
                 self.emit(EventKind::Status { status: Status::Connected, nick: self.nick.clone(), error: String::new() });
                 self.info(m.params.last().cloned().unwrap_or_default());
                 let chans = self.hub.db.call(move |c| db::list_channels(c, net)).await.unwrap_or_default();
-                for (name, key) in chans {
+                for (name, key, _) in chans {
                     let line = if key.is_empty() { format!("JOIN {name}") } else { format!("JOIN {name} {key}") };
                     self.send(&clean(&line)).await?;
                 }

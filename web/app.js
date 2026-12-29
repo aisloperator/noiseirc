@@ -63,7 +63,7 @@ const S = {
 function netFromState(n) {
   const channels = {};
   for (const c of n.channels) channels[lower(c.name)] = c;
-  return { id: n.id, name: n.name, status: n.status, nick: n.nick, error: n.error, channels, queries: n.queries };
+  return { id: n.id, name: n.name, status: n.status, nick: n.nick, error: n.error, channels, queries: n.queries, opened: n.opened };
 }
 
 /** All tabs, in display order: each network, then its channels, then its private chats. */
@@ -254,9 +254,23 @@ function memberList(net, channel) {
   return c ? c.members : null;
 }
 
-/** Deletes what is stored about networks that are gone, maybe removed while this app was away. */
-function forgetRemovedNetworks() {
-  for (const o of [S.logs, S.unread]) for (const k of Object.keys(o)) if (!S.nets[k.split('/')[0]]) delete o[k];
+/** Deletes what is stored about tabs that are gone, maybe closed on another device. */
+function forgetClosedTabs() {
+  const open = new Set(tabs().map(t => t.key));
+  for (const o of [S.logs, S.unread]) for (const k of Object.keys(o)) if (!open.has(k)) delete o[k];
+}
+
+/** Deletes the lines from before each tab was opened: it was closed and opened again since then. */
+function forgetEarlierTabs() {
+  for (const net of Object.values(S.nets)) {
+    for (const [target, at] of Object.entries(net.opened)) {
+      const key = tabKey(net.id, target);
+      const log = S.logs[key];
+      if (!log || !log.some(l => l.t < at)) continue;
+      S.logs[key] = log.filter(l => l.t >= at);
+      delete S.unread[key];
+    }
+  }
 }
 
 /**
@@ -278,6 +292,8 @@ function onEvent(ev) {
   if (live) S.liveSeq = ev.seq;
   const net = S.nets[ev.net];
   const me = net ? net.nick : '';
+  // A replayed event about several channels can be from before one of their tabs was opened.
+  const inTab = target => live || !(ev.ts < net?.opened[lower(target)]);
   switch (ev.type) {
     case 'message': {
       const mention = !ev.own && me && lower(ev.text).includes(lower(me));
@@ -297,7 +313,7 @@ function onEvent(ev) {
       const who = ev.type === 'kick' ? `${ev.nick} was kicked by ${ev.by}` : `${ev.nick} left`;
       addToTarget(ev.net, ev.channel, { k: 'event', x: who + (ev.reason ? ` (${ev.reason})` : '') }, ev.ts);
       if (live && net) {
-        if (ev.own && ev.type === 'part') delete net.channels[lower(ev.channel)];
+        if (ev.own && ev.type === 'part') { delete net.channels[lower(ev.channel)]; forgetClosedTabs(); }
         else if (ev.own) { const c = net.channels[lower(ev.channel)]; if (c) { c.joined = false; c.members = []; } }
         else { const ms = memberList(ev.net, ev.channel); if (ms) net.channels[lower(ev.channel)].members = ms.filter(m => lower(bare(m)) !== lower(ev.nick)); }
       }
@@ -305,7 +321,7 @@ function onEvent(ev) {
     }
     case 'quit':
       for (const ch of ev.channels) {
-        addToTarget(ev.net, ch, { k: 'event', x: `${ev.nick} quit` + (ev.reason ? ` (${ev.reason})` : '') }, ev.ts);
+        if (inTab(ch)) addToTarget(ev.net, ch, { k: 'event', x: `${ev.nick} quit` + (ev.reason ? ` (${ev.reason})` : '') }, ev.ts);
         if (live) { const c = net?.channels[lower(ch)]; if (c) c.members = c.members.filter(m => lower(bare(m)) !== lower(ev.nick)); }
       }
       break;
@@ -313,7 +329,7 @@ function onEvent(ev) {
       const text = ev.own ? `You are now known as ${ev.new}` : `${ev.old} is now known as ${ev.new}`;
       const targets = ev.own ? [''] : [...ev.channels];
       if (net && net.queries.some(q => lower(q) === lower(ev.old))) targets.push(ev.old);
-      for (const t of targets) addToTarget(ev.net, t, { k: 'event', x: text }, ev.ts);
+      for (const t of targets) if (inTab(t)) addToTarget(ev.net, t, { k: 'event', x: text }, ev.ts);
       if (live && net) {
         if (ev.own) net.nick = ev.new;
         for (const ch of ev.channels) {
@@ -346,18 +362,18 @@ function onEvent(ev) {
       if (live && S.pendingQuery === lower(ev.nick)) { S.pendingQuery = null; selectTab(tabKey(ev.net, ev.nick)); }
       break;
     case 'query_close':
-      if (live && net) net.queries = net.queries.filter(q => lower(q) !== lower(ev.nick));
+      if (live && net) { net.queries = net.queries.filter(q => lower(q) !== lower(ev.nick)); forgetClosedTabs(); }
       break;
     case 'network_updated':
       if (live) {
         if (net) net.name = ev.name;
-        else S.nets[ev.net] = { id: ev.net, name: ev.name, status: 'disconnected', nick: '', error: '', channels: {}, queries: [] };
+        else S.nets[ev.net] = { id: ev.net, name: ev.name, status: 'disconnected', nick: '', error: '', channels: {}, queries: [], opened: {} };
       }
       break;
     case 'network_removed':
       if (live) {
         delete S.nets[ev.net];
-        forgetRemovedNetworks();
+        forgetClosedTabs();
       }
       break;
   }
@@ -383,7 +399,9 @@ function onServerMessage(m) {
       store.set('user', m.user);
       S.nets = {};
       for (const n of m.networks) S.nets[n.id] = netFromState(n);
-      forgetRemovedNetworks();
+      forgetClosedTabs();
+      forgetEarlierTabs();
+      saveSoon();
       offerUpdate(m.client_version);
       if (m.gap) for (const id of Object.keys(S.nets)) addLine(tabKey(id), { k: 'info', x: 'Some messages from while you were away may be missing.' });
       for (const t of m.missed) addToTarget(t.net, t.target, { k: 'info', x: '…some messages were missed…' }, t.ts);

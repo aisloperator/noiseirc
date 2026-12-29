@@ -75,6 +75,11 @@ CREATE TABLE certificates (
     not_after  INTEGER NOT NULL,
     PRIMARY KEY (directory, names)
 );
+"#,
+// When the tab was opened, in milliseconds; 0 if that was before this was recorded.
+r#"
+ALTER TABLE channels ADD COLUMN opened_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queries ADD COLUMN opened_at INTEGER NOT NULL DEFAULT 0;
 "#];
 
 /// Sessions unused for this long are deleted at startup.
@@ -543,18 +548,20 @@ pub fn connected_networks(c: &Connection) -> rusqlite::Result<Vec<(i64, i64)>> {
 // Joined channels and open private chats
 
 /// Channels to join on connect, as `(name, key)`.
-pub fn list_channels(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut st = c.prepare("SELECT name, key FROM channels WHERE network_id = ?1 ORDER BY id")?;
-    st.query_map([network_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+/// Each channel's name, key, and when its tab was opened.
+pub fn list_channels(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<(String, String, i64)>> {
+    let mut st = c.prepare("SELECT name, key, opened_at FROM channels WHERE network_id = ?1 ORDER BY id")?;
+    st.query_map([network_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
 }
 
-/// Adds a channel; an existing one keeps its key unless a new non-empty key is given.
+/// Adds a channel; an existing one keeps its key unless a new non-empty key is given, and stays
+/// opened when it was.
 pub fn add_channel(c: &Connection, network_id: i64, name: &str, key: &str) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT INTO channels (network_id, name, key) VALUES (?1, ?2, ?3)
+        "INSERT INTO channels (network_id, name, key, opened_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (network_id, name) DO UPDATE SET
            key = CASE WHEN excluded.key <> '' THEN excluded.key ELSE key END",
-        params![network_id, name, key],
+        params![network_id, name, key, now_ms()],
     )?;
     Ok(())
 }
@@ -567,15 +574,16 @@ pub fn remove_channel(c: &Connection, network_id: i64, name: &str) -> rusqlite::
     Ok(())
 }
 
-pub fn list_queries(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<String>> {
-    let mut st = c.prepare("SELECT nick FROM queries WHERE network_id = ?1 ORDER BY id")?;
-    st.query_map([network_id], |r| r.get(0))?.collect()
+/// Each private chat's nick, and when its tab was opened.
+pub fn list_queries(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut st = c.prepare("SELECT nick, opened_at FROM queries WHERE network_id = ?1 ORDER BY id")?;
+    st.query_map([network_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
 pub fn add_query(c: &Connection, network_id: i64, nick: &str) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT INTO queries (network_id, nick) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-        params![network_id, nick],
+        "INSERT INTO queries (network_id, nick, opened_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+        params![network_id, nick, now_ms()],
     )?;
     Ok(())
 }
