@@ -143,6 +143,8 @@ The app opens a WebSocket to `/api/ws` and sends `{"type":"hello","token":…,"s
 
 The app's copy of topics, members, nicks and connection status always comes from the latest `state`, plus the live events after it; replayed events only add lines to tabs.  So it is right again after every reconnect, whatever the app missed.  Live events have consecutive sequence numbers: if one is skipped, or the app fails to process one, the app reconnects to get the `state` again.  If a connection falls too far behind, the server sends a new `state` by itself.
 
+The server decides which tab an event's text belongs to when the event happens: if there is no tab for its channel or nick then, its target is empty, which means the network's own tab.  The app ignores text for a tab that has been closed since, such as by another device.
+
 The HTTP API (all except login take `Authorization: Bearer <token>`):
 
 | Method and path | Purpose |

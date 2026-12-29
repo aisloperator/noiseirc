@@ -119,10 +119,13 @@ function addLine(key, line, ts) {
   saveSoon();
 }
 
-/** Logs to the target's tab if it exists, else to the network's tab. */
+/**
+ * Logs to the target's tab, or to the network's tab if the target is empty.  If there is no such tab,
+ * it was closed after this happened (maybe by another device), so the line doesn't belong anywhere.
+ */
 function addToTarget(net, target, line, ts) {
   const key = tabKey(net, target);
-  addLine(tabs().some(t => t.key === key) ? key : tabKey(net), line, ts);
+  if (tabs().some(t => t.key === key)) addLine(key, line, ts);
 }
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/g;
@@ -359,9 +362,10 @@ function onEvent(ev) {
       break;
   }
   if (live) {
-    if (!tabs().some(t => t.key === S.active)) S.active = tabs()[0]?.key ?? null;
+    const closed = !tabs().some(t => t.key === S.active);
+    if (closed) S.active = tabs()[0]?.key ?? null;
     renderTabs(); renderTopic(); renderEntry();
-    if (ev.type === 'network_removed') renderMessages();
+    if (closed) renderMessages(); // Else the closed tab's messages would stay on the screen.
     refreshPanel();
   }
   ackSoon();

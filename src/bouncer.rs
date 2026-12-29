@@ -75,7 +75,8 @@ pub enum MsgKind {
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
-    /// `target` is the tab: a channel, or the other party's nick for a private chat.
+    /// `target` is the tab: a channel, or the other party's nick for a private chat.  Empty for
+    /// the network's own tab, such as for a notice from someone without an open private chat.
     Message { target: String, from: String, text: String, kind: MsgKind, own: bool },
     Join { channel: String, nick: String, own: bool },
     Part { channel: String, nick: String, reason: String, own: bool },
@@ -155,8 +156,23 @@ fn contains_ci(list: &[String], name: &str) -> bool {
     list.iter().any(|x| lower(x) == l)
 }
 
-/// Updates live network state for an event.
+/// Whether there is a tab for a channel or private chat.
+fn has_tab(net: &NetState, target: &str) -> bool {
+    net.channels.contains_key(&lower(target)) || contains_ci(&net.saved, target) || contains_ci(&net.queries, target)
+}
+
+/// Updates live network state for an event.  Text for a tab that doesn't exist is redirected to the
+/// network's own tab.  That is decided here, once, because an app that gets the event later can't
+/// tell whether the tab didn't exist then, or has been closed since.
 fn apply(net: &mut NetState, kind: &mut EventKind) {
+    if let EventKind::Message { target: tab, .. }
+    | EventKind::Info { target: tab, .. }
+    | EventKind::Topic { channel: tab, .. } = kind
+    {
+        if !has_tab(net, tab) {
+            tab.clear();
+        }
+    }
     match kind {
         EventKind::Join { channel, nick, own } => {
             if *own {
@@ -783,11 +799,7 @@ impl Bouncer {
                     return Err("Usage: /msg nick message".into());
                 }
                 let kind = if cmd.eq_ignore_ascii_case("notice") { MsgKind::Notice } else { MsgKind::Privmsg };
-                hub.send(net, NetCmd::Privmsg { target: to.clone(), text: body, kind })?;
-                if kind == MsgKind::Privmsg && !is_channel(&to) {
-                    hub.open_query(net, &to).await;
-                }
-                Ok(())
+                hub.send(net, NetCmd::Privmsg { target: to, text: body, kind })
             }
             "query" | "q" => {
                 let to = args.next().ok_or("Usage: /query nick [message]")?.to_string();
@@ -860,6 +872,31 @@ mod tests {
         assert_eq!(n.saved, vec!["#Rust".to_string()]);
         apply(&mut n, &mut EventKind::Part { channel: "#rust".into(), nick: "me".into(), reason: String::new(), own: true });
         assert!(n.channels.is_empty() && n.saved.is_empty());
+    }
+
+    #[test]
+    fn text_without_a_tab_goes_to_the_network_tab() {
+        let target = |n: &mut NetState, mut kind: EventKind| {
+            apply(n, &mut kind);
+            match kind {
+                EventKind::Message { target, .. } | EventKind::Info { target, .. } => target,
+                EventKind::Topic { channel, .. } => channel,
+                _ => unreachable!(),
+            }
+        };
+        let mut n = net();
+        assert_eq!(target(&mut n, msg("bob")), "");
+        assert_eq!(target(&mut n, EventKind::Info { text: "x".into(), target: "#a".into() }), "");
+        assert_eq!(target(&mut n, EventKind::Topic { channel: "#a".into(), topic: "x".into(), by: String::new() }), "");
+        apply(&mut n, &mut EventKind::QueryOpen { nick: "Bob".into() });
+        assert_eq!(target(&mut n, msg("bob")), "bob");
+        apply(&mut n, &mut EventKind::Join { channel: "#A".into(), nick: "me".into(), own: true });
+        assert_eq!(target(&mut n, msg("#a")), "#a");
+        // The tab stays after being kicked or disconnected, but not after leaving.
+        n.channels.clear();
+        assert_eq!(target(&mut n, msg("#a")), "#a");
+        apply(&mut n, &mut EventKind::Part { channel: "#a".into(), nick: "me".into(), reason: String::new(), own: true });
+        assert_eq!(target(&mut n, msg("#a")), "");
     }
 
     const DAY: i64 = 24 * HOUR_MS;

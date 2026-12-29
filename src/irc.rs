@@ -333,6 +333,10 @@ impl<W: AsyncWrite + Unpin> Conn<W> {
             NetCmd::Privmsg { target, text, kind } => {
                 let target = clean(&target);
                 let verb = if kind == MsgKind::Notice { "NOTICE" } else { "PRIVMSG" };
+                // Before the message, so that the message goes in its tab.
+                if kind != MsgKind::Notice && !is_channel(&target) {
+                    self.hub.open_query(self.net, &target).await;
+                }
                 for piece in split_text(&clean(&text), MAX_TEXT.saturating_sub(target.len()).max(100)) {
                     let body = if kind == MsgKind::Action { format!("\x01ACTION {piece}\x01") } else { piece.clone() };
                     self.send(&format!("{verb} {target} :{body}")).await?;
