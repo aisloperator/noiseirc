@@ -226,6 +226,32 @@ fn validate_network(n: &mut NetworkInput) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Checks the SASL settings that the network will have, given what it has now if it exists.
+fn validate_sasl(n: &mut NetworkInput, now: Option<&db::Network>) -> Result<(), ApiError> {
+    if let Some(a) = &mut n.sasl_account {
+        *a = a.trim().to_string();
+    }
+    let account = n.sasl_account.as_deref().or(now.map(|n| n.sasl_account.as_str())).unwrap_or("");
+    if account.is_empty() {
+        n.sasl_password = None;
+        return Ok(());
+    }
+    if account.len() > 64 || account.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(err(400, "invalid SASL account"));
+    }
+    match &n.sasl_password {
+        Some(p) if p.is_empty() || p.len() > 512 || p.contains(|c: char| c.is_control()) => {
+            return Err(err(400, "invalid SASL password"));
+        }
+        None if !now.is_some_and(|n| n.has_sasl_password) => return Err(err(400, "the SASL account needs its password")),
+        _ => {}
+    }
+    if n.servers.iter().any(|s| !s.tls) {
+        return Err(err(400, "with a SASL account, every server needs TLS, to protect the password"));
+    }
+    Ok(())
+}
+
 async fn create_network(ctx: &Arc<Ctx>, req: &Request, user: &User) -> ApiResult {
     #[derive(Deserialize)]
     struct Create {
@@ -236,6 +262,7 @@ async fn create_network(ctx: &Arc<Ctx>, req: &Request, user: &User) -> ApiResult
     }
     let Create { mut net, connect } = body(req)?;
     validate_network(&mut net)?;
+    validate_sasl(&mut net, None)?;
     let uid = user.id;
     let id = ctx.db.call(move |c| db::create_network(c, uid, &net)).await?;
     ctx.bouncer.network_changed(uid, id).await?;
@@ -246,9 +273,10 @@ async fn create_network(ctx: &Arc<Ctx>, req: &Request, user: &User) -> ApiResult
 }
 
 async fn update_network(ctx: &Arc<Ctx>, req: &Request, user: &User, id: i64) -> ApiResult {
-    own_network(ctx, user, id).await?;
+    let now = own_network(ctx, user, id).await?;
     let mut net: NetworkInput = body(req)?;
     validate_network(&mut net)?;
+    validate_sasl(&mut net, Some(&now))?;
     ctx.db.call(move |c| db::update_network(c, id, &net)).await?;
     ctx.bouncer.network_changed(user.id, id).await?;
     Ok(Response::json(200, &own_network(ctx, user, id).await?))
@@ -553,5 +581,46 @@ async fn session_loop(ctx: &Arc<Ctx>, out: &mpsc::Sender<Out>, input: &mut mpsc:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sasl_settings() {
+        let input = |v: serde_json::Value, tls: bool| {
+            let mut n = json!({ "name": "n", "nick": "me", "servers": [{ "host": "irc.example.com", "port": 6697, "tls": tls }] });
+            n.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            serde_json::from_value::<NetworkInput>(n).unwrap()
+        };
+        let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let uid = db::create_user(&c, "alice", "", false).unwrap();
+        for bad in [json!({ "sasl_account": "me" }), json!({ "sasl_account": "a b", "sasl_password": "x" }), json!({ "sasl_account": "me", "sasl_password": "a\0b" })] {
+            assert!(validate_sasl(&mut input(bad, true), None).is_err());
+        }
+        let good = json!({ "sasl_account": " me ", "sasl_password": "pw" });
+        assert!(validate_sasl(&mut input(good.clone(), false), None).is_err(), "needs TLS");
+        let mut n = input(good, true);
+        assert!(validate_sasl(&mut n, None).is_ok());
+        let id = db::create_network(&mut c, uid, &n).unwrap();
+        let mut update = |v, tls| {
+            let now = db::get_network(&c, id).unwrap().unwrap();
+            let mut n = input(v, tls);
+            let ok = validate_sasl(&mut n, Some(&now)).is_ok();
+            if ok {
+                db::update_network(&mut c, id, &n).unwrap();
+            }
+            let n = db::get_network(&c, id).unwrap().unwrap();
+            assert!(!serde_json::to_string(&n).unwrap().contains(":\"pw"), "the password isn't sent to the app");
+            (ok, n.sasl_account, n.sasl_password)
+        };
+        let is = |ok, a: &str, p: &str| (ok, a.to_string(), p.to_string());
+        assert_eq!(update(json!({}), true), is(true, "me", "pw"), "apps from before SASL keep it");
+        assert_eq!(update(json!({}), false), is(false, "me", "pw"));
+        assert_eq!(update(json!({ "sasl_account": "you" }), true), is(true, "you", "pw"));
+        assert_eq!(update(json!({ "sasl_account": "you", "sasl_password": "pw2" }), true), is(true, "you", "pw2"));
+        assert_eq!(update(json!({ "sasl_account": "" }), false), is(true, "", ""));
     }
 }

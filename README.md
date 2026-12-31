@@ -145,6 +145,16 @@ When the server has a newer version of the app than the one that is running, a b
 
 The app has a light and a dark theme.  Choose one under ☰ → **Theme**, or leave it on **Auto** (the default) to follow the phone's or computer's own setting; if the browser doesn't tell the app what that is, Auto is light.  The choice is kept on each device separately, and logging out doesn't change it.
 
+### Logging in to a network with SASL
+
+Some networks require you to log in to your account while connecting, when the connection comes from a cloud or hosting provider's address.  [Libera.Chat](https://libera.chat/guides/sasl) does this for many of them.  It is also a good way to log in to your account on any network that has SASL.
+
+1. Register an account on the network once, with any IRC client, from an address where that is allowed (such as at home).  On Libera.Chat, this is `/msg NickServ REGISTER password email`, and then what the e-mail says to do.
+2. In NoiseIRC, add or edit the network, and set **SASL account** (usually the nick you registered) and **SASL password**.  Every server of the network needs TLS.
+3. Connect; if it was already connected, disconnect first.  From then on, the server logs in every time it connects.
+
+If the login doesn't work, NoiseIRC doesn't connect without it.  It tries again later, but if the account or password is refused three times in a row, it stops until you connect again.  The mechanism is `PLAIN`.  To stop using SASL, empty **SASL account**; this also deletes the password from the server.
+
 ## How long the server keeps messages
 
 The server is only a temporary buffer for messages, in RAM and never on disk.  Every hour, it deletes the messages that:
@@ -180,7 +190,7 @@ The HTTP API (all except login take `Authorization: Bearer <token>`):
 | `POST /api/logout` | End this session |
 | `GET /api/me` | The current user |
 | `PUT /api/me/password` | `{old, new}` |
-| `GET, POST /api/networks` | List, or create (`{name, nick, username, realname, password, servers: [{host, port, tls}], connect}`) |
+| `GET, POST /api/networks` | List, or create (`{name, nick, username, realname, password, sasl_account, sasl_password, servers: [{host, port, tls}], connect}`) |
 | `GET, PUT, DELETE /api/networks/{id}` | Read, edit or delete one network |
 | `POST /api/networks/{id}/connect`, `/disconnect` | Connect or disconnect |
 | `GET, POST /api/users`, `PUT, DELETE /api/users/{id}` | Manage users (administrators only) |

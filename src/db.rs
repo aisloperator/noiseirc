@@ -85,6 +85,11 @@ ALTER TABLE queries ADD COLUMN opened_at INTEGER NOT NULL DEFAULT 0;
 // clearing sets opened_at.
 r#"
 ALTER TABLE networks ADD COLUMN cleared_at INTEGER NOT NULL DEFAULT 0;
+"#,
+// The account to log in to with SASL when connecting; empty to not use SASL.
+r#"
+ALTER TABLE networks ADD COLUMN sasl_account TEXT NOT NULL DEFAULT '';
+ALTER TABLE networks ADD COLUMN sasl_password TEXT NOT NULL DEFAULT '';
 "#];
 
 /// Sessions unused for this long are deleted at startup.
@@ -434,6 +439,12 @@ pub struct Network {
     #[serde(skip)]
     pub password: String,
     pub has_password: bool,
+    /// The account to log in to with SASL when connecting; empty to not use SASL.
+    pub sasl_account: String,
+    /// Never sent to the app, like `password`.
+    #[serde(skip)]
+    pub sasl_password: String,
+    pub has_sasl_password: bool,
     /// Whether the user wants this network connected (it is reconnected at server startup).
     pub connected: bool,
     /// When the network's own tab was last cleared; 0 if never.
@@ -454,6 +465,12 @@ pub struct NetworkInput {
     /// `None` keeps the current password; `Some("")` clears it.
     #[serde(default)]
     pub password: Option<String>,
+    /// `None` keeps the current account; `Some("")` turns SASL off and forgets its password.
+    #[serde(default)]
+    pub sasl_account: Option<String>,
+    /// `None` keeps the current password.
+    #[serde(default)]
+    pub sasl_password: Option<String>,
     pub servers: Vec<Server>,
 }
 
@@ -467,10 +484,11 @@ fn load_servers(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<Server>
     .collect()
 }
 
-const NETWORK_COLS: &str = "id, user_id, name, nick, username, realname, password, connected, cleared_at";
+const NETWORK_COLS: &str = "id, user_id, name, nick, username, realname, password, connected, cleared_at, sasl_account, sasl_password";
 
 fn row_network(r: &rusqlite::Row) -> rusqlite::Result<Network> {
     let password: String = r.get(6)?;
+    let sasl_password: String = r.get(10)?;
     Ok(Network {
         id: r.get(0)?,
         user_id: r.get(1)?,
@@ -480,6 +498,9 @@ fn row_network(r: &rusqlite::Row) -> rusqlite::Result<Network> {
         realname: r.get(5)?,
         has_password: !password.is_empty(),
         password,
+        sasl_account: r.get(9)?,
+        has_sasl_password: !sasl_password.is_empty(),
+        sasl_password,
         connected: r.get(7)?,
         cleared_at: r.get(8)?,
         servers: Vec::new(),
@@ -525,6 +546,20 @@ fn replace_servers(c: &Connection, network_id: i64, servers: &[Server]) -> rusql
     Ok(())
 }
 
+fn set_sasl(c: &Connection, network_id: i64, n: &NetworkInput) -> rusqlite::Result<()> {
+    if let Some(pw) = &n.sasl_password {
+        c.execute("UPDATE networks SET sasl_password = ?1 WHERE id = ?2", params![pw, network_id])?;
+    }
+    if let Some(account) = &n.sasl_account {
+        c.execute(
+            "UPDATE networks SET sasl_account = ?1, sasl_password = CASE WHEN ?1 = '' THEN '' ELSE sasl_password END
+             WHERE id = ?2",
+            params![account, network_id],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn create_network(c: &mut Connection, user_id: i64, n: &NetworkInput) -> rusqlite::Result<i64> {
     let tx = c.transaction()?;
     tx.execute(
@@ -540,6 +575,7 @@ pub fn create_network(c: &mut Connection, user_id: i64, n: &NetworkInput) -> rus
         ],
     )?;
     let id = tx.last_insert_rowid();
+    set_sasl(&tx, id, n)?;
     replace_servers(&tx, id, &n.servers)?;
     tx.commit()?;
     Ok(id)
@@ -554,6 +590,7 @@ pub fn update_network(c: &mut Connection, id: i64, n: &NetworkInput) -> rusqlite
     if let Some(pw) = &n.password {
         tx.execute("UPDATE networks SET password = ?1 WHERE id = ?2", params![pw, id])?;
     }
+    set_sasl(&tx, id, n)?;
     replace_servers(&tx, id, &n.servers)?;
     tx.commit()
 }

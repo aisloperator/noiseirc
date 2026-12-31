@@ -5,7 +5,7 @@
 // The server version in which the app last changed.  Set this to the next release's version when
 // changing any of the app's files (everything in web/ except the greeting page).  The server reads
 // it from here, and tells apps that are still running another version.
-const CLIENT_VERSION = '0.9.0';
+const CLIENT_VERSION = '0.10.0';
 
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
@@ -712,7 +712,7 @@ async function toggleNetwork(n) {
 
 async function editNetwork(id) {
   S.menuOpen = false;
-  let net = { name: '', nick: S.user?.username || '', username: '', realname: '', has_password: false, servers: [{ host: '', port: 6697, tls: true }] };
+  let net = { name: '', nick: S.user?.username || '', username: '', realname: '', has_password: false, sasl_account: '', has_sasl_password: false, servers: [{ host: '', port: 6697, tls: true }] };
   if (id !== null) {
     try { net = await api('GET', `networks/${id}`); } catch (err) { alert(err.message); return; }
   }
@@ -722,6 +722,9 @@ async function editNetwork(id) {
     username: h('input', { class: 'field', value: net.username, autocapitalize: 'none', placeholder: 'same as nick' }),
     realname: h('input', { class: 'field', value: net.realname, placeholder: 'same as nick' }),
     password: h('input', { class: 'field', type: 'password', autocomplete: 'off', placeholder: net.has_password ? '(unchanged)' : '(none)' }),
+    saslAccount: h('input', { class: 'field', value: net.sasl_account, autocapitalize: 'none', autocomplete: 'off', placeholder: '(none)' }),
+    // Browsers don't fill in a saved password (such as the one for this app) when it is a new one.
+    saslPassword: h('input', { class: 'field', type: 'password', autocomplete: 'new-password', placeholder: net.has_sasl_password ? '(unchanged)' : '(none)' }),
     connect: h('input', { type: 'checkbox', checked: true }),
   };
   const servers = h('div');
@@ -740,12 +743,14 @@ async function editNetwork(id) {
       e.preventDefault();
       const body = {
         name: f.name.value, nick: f.nick.value, username: f.username.value, realname: f.realname.value,
+        sasl_account: f.saslAccount.value,
         servers: [...servers.children].map(r => {
           const [host, port, tls] = r.querySelectorAll('input');
           return { host: host.value.trim(), port: parseInt(port.value, 10) || 0, tls: tls.checked };
         }),
       };
       if (f.password.value) body.password = f.password.value;
+      if (f.saslPassword.value) body.sasl_password = f.saslPassword.value;
       try {
         if (id === null) { body.connect = f.connect.checked; await api('POST', 'networks', body); }
         else await api('PUT', `networks/${id}`, body);
@@ -761,6 +766,10 @@ async function editNetwork(id) {
   h('label', {}, 'Server password'), f.password,
   h('label', {}, 'Servers (tried in order)'), servers,
   h('button', { type: 'button', class: 'btn', onclick: () => addServer({ host: '', port: 6697, tls: true }) }, '+ Server'),
+  h('h3', {}, 'SASL login'),
+  h('small', {}, 'If you have an account on this network, such as with NickServ, log in to it when connecting.  Libera.Chat requires this from many cloud servers.'),
+  h('label', {}, 'SASL account'), f.saslAccount,
+  h('label', {}, 'SASL password'), f.saslPassword,
   id === null ? h('label', { class: 'check' }, f.connect, 'Connect now') : null,
   error,
   h('div', { class: 'actions' },

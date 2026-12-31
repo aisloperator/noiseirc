@@ -83,6 +83,7 @@ impl Bouncer {
             line!(o, "\nNetwork {}: {:?}", n.id, n.name);
             line!(o, "  nick {:?}, username {:?}, real name {:?}", n.nick, n.username, n.realname);
             line!(o, "  password: {}", secret(n.has_password));
+            line!(o, "  SASL account: {:?}, password: {}", n.sasl_account, secret(n.has_sasl_password));
             line!(o, "  stay connected: {}", yes(n.connected));
             line!(o, "  network's tab cleared: {}", if n.cleared_at == 0 { "never".into() } else { time(n.cleared_at) });
             for s in &n.servers {

@@ -20,6 +20,11 @@ const IDLE_PING: Duration = Duration::from_secs(150);
 const PING_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRY_MIN_SECS: u64 = 5;
 const RETRY_MAX_SECS: u64 = 300;
+/// How long logging in with SASL can take, from when the connection is open.
+const SASL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Stop trying to connect after the SASL login was refused this many times in a row.  More than once,
+/// because the server also refuses it when something is wrong on its side.
+const SASL_MAX_REFUSED: u32 = 3;
 /// Bytes of message text per PRIVMSG line, leaving room for the prefix the server adds.
 const MAX_TEXT: usize = 400;
 
@@ -128,6 +133,16 @@ fn split_text(text: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// The lines that answer the server's `AUTHENTICATE +`, for the PLAIN mechanism.
+fn sasl_plain(account: &str, password: &str) -> Vec<String> {
+    let data = crate::ws::base64(format!("{account}\0{account}\0{password}").as_bytes());
+    let mut lines: Vec<String> = data.as_bytes().chunks(400).map(|c| format!("AUTHENTICATE {}", String::from_utf8_lossy(c))).collect();
+    if data.len() % 400 == 0 {
+        lines.push("AUTHENTICATE +".into()); // Only a shorter piece ends it.
+    }
+    lines
+}
+
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -150,7 +165,8 @@ async fn open(server: &db::Server) -> io::Result<Box<dyn Io>> {
 enum End {
     /// The user asked to disconnect (or the network went away).
     Quit,
-    Lost { registered: bool, error: String },
+    /// `refused` is whether that was because the server refused the SASL login.
+    Lost { registered: bool, refused: bool, error: String },
 }
 
 /// Keeps one network connected, cycling through its servers and retrying with backoff, until
@@ -158,6 +174,7 @@ enum End {
 pub async fn run(hub: Arc<UserHub>, net: i64, gen_id: u64, mut cmds: mpsc::UnboundedReceiver<NetCmd>) {
     let mut server_index = 0usize;
     let mut failures = 0u32;
+    let mut refusals = 0u32;
     loop {
         let cfg = match hub.db.call(move |c| db::get_network(c, net)).await {
             Ok(Some(n)) if n.user_id == hub.user_id => n,
@@ -179,12 +196,18 @@ pub async fn run(hub: Arc<UserHub>, net: i64, gen_id: u64, mut cmds: mpsc::Unbou
 
         match session(&hub, net, &cfg, &server, &mut cmds).await {
             End::Quit => break,
-            End::Lost { registered, error } => {
+            End::Lost { registered, refused, error } => {
                 hub.emit(net, EventKind::Status { status: Status::Disconnected, nick: String::new(), error: error.clone() });
                 hub.emit(net, EventKind::Info { text: format!("Disconnected: {error}"), target: String::new() });
                 failures = if registered { 0 } else { failures + 1 };
                 if !registered {
                     server_index += 1;
+                }
+                refusals = if refused { refusals + 1 } else { 0 };
+                if refusals >= SASL_MAX_REFUSED {
+                    let text = "Not trying again.  Check the SASL account and password in the network's settings, and then connect.";
+                    hub.emit(net, EventKind::Info { text: text.into(), target: String::new() });
+                    break;
                 }
             }
         }
@@ -215,6 +238,16 @@ fn finish(hub: &UserHub, net: i64, gen_id: u64) {
     }
 }
 
+/// Logging in with SASL, which happens before the server lets us in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sasl {
+    /// Not used, or done.
+    No,
+    /// Waiting for the server to agree to SASL, or for the login's result.
+    Pending,
+    Refused,
+}
+
 struct Conn<W> {
     hub: Arc<UserHub>,
     net: i64,
@@ -224,6 +257,11 @@ struct Conn<W> {
     names: HashMap<String, Vec<String>>,
     /// Keys given in `/join`, saved once the server confirms the join.
     keys: HashMap<String, String>,
+    sasl: Sasl,
+    sasl_account: String,
+    sasl_password: String,
+    /// What the server said in an `ERROR`, which is why it closes the connection.
+    server_error: Option<String>,
 }
 
 async fn session(
@@ -233,11 +271,20 @@ async fn session(
     server: &db::Server,
     cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
 ) -> End {
-    let lost = |registered, e: &dyn std::fmt::Display| End::Lost { registered, error: e.to_string() };
-    let stream = match open(server).await {
-        Ok(s) => s,
-        Err(e) => return lost(false, &e),
-    };
+    match open(server).await {
+        Ok(s) => talk(hub, net, cfg, s, cmds).await,
+        Err(e) => End::Lost { registered: false, refused: false, error: e.to_string() },
+    }
+}
+
+/// The session on an open connection.
+async fn talk(
+    hub: &Arc<UserHub>,
+    net: i64,
+    cfg: &db::Network,
+    stream: impl Io,
+    cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
+) -> End {
     let (rd, wr) = tokio::io::split(stream);
     let mut lines = BufReader::new(rd).split(b'\n');
     let mut c = Conn {
@@ -248,19 +295,28 @@ async fn session(
         registered: false,
         names: HashMap::new(),
         keys: HashMap::new(),
+        sasl: if cfg.sasl_account.is_empty() { Sasl::No } else { Sasl::Pending },
+        sasl_account: cfg.sasl_account.clone(),
+        sasl_password: cfg.sasl_password.clone(),
+        server_error: None,
     };
 
     let username = if cfg.username.is_empty() { &cfg.nick } else { &cfg.username };
     let realname = if cfg.realname.is_empty() { &cfg.nick } else { &cfg.realname };
     let mut hello = String::new();
+    if c.sasl == Sasl::Pending {
+        // The server doesn't let us in until CAP END, which is only sent once we are logged in.
+        hello.push_str("CAP REQ :sasl\r\n");
+    }
     if !cfg.password.is_empty() {
         hello.push_str(&format!("PASS :{}\r\n", clean(&cfg.password)));
     }
     hello.push_str(&format!("NICK {}\r\nUSER {} 0 * :{}", clean(&cfg.nick), clean(username), clean(realname)));
     if let Err(e) = c.send(&hello).await {
-        return lost(false, &e);
+        return c.lost(&e);
     }
 
+    let sasl_deadline = Instant::now() + SASL_TIMEOUT;
     let mut deadline = Instant::now() + IDLE_PING;
     let mut pinged = false;
     loop {
@@ -268,25 +324,28 @@ async fn session(
             seg = lines.next_segment() => {
                 let line = match seg {
                     Ok(Some(l)) => l,
-                    Ok(None) => return lost(c.registered, &"connection closed by server"),
-                    Err(e) => return lost(c.registered, &e),
+                    Ok(None) => return c.lost(&"connection closed by server"),
+                    Err(e) => return c.lost(&e),
                 };
                 deadline = Instant::now() + IDLE_PING;
                 pinged = false;
                 if let Some(m) = parse(&String::from_utf8_lossy(&line)) {
                     if let Err(e) = c.on_message(m).await {
-                        return lost(c.registered, &e);
+                        return c.lost(&e);
                     }
                 }
             }
+            _ = sleep_until(sasl_deadline), if c.sasl == Sasl::Pending => {
+                return c.lost(&"logging in with SASL took too long");
+            }
             _ = sleep_until(deadline) => {
                 if pinged {
-                    return lost(c.registered, &"ping timeout");
+                    return c.lost(&"ping timeout");
                 }
                 pinged = true;
                 deadline = Instant::now() + PING_TIMEOUT;
                 if let Err(e) = c.send("PING :noiseirc").await {
-                    return lost(c.registered, &e);
+                    return c.lost(&e);
                 }
             }
             cmd = cmds.recv() => {
@@ -302,7 +361,7 @@ async fn session(
                     Some(cmd) => c.on_command(cmd).await,
                 };
                 if let Err(e) = r {
-                    return lost(c.registered, &e);
+                    return c.lost(&e);
                 }
             }
         }
@@ -322,6 +381,46 @@ impl<W: AsyncWrite + Unpin> Conn<W> {
 
     fn info(&self, text: impl Into<String>) {
         self.emit(EventKind::Info { text: text.into(), target: String::new() });
+    }
+
+    /// The end of the connection.  The server's own reason, if it gave one, says more than `e`.
+    fn lost(&self, e: &dyn std::fmt::Display) -> End {
+        let mut error = e.to_string();
+        if let Some(reason) = self.server_error.as_ref().filter(|_| self.sasl != Sasl::Refused) {
+            error = reason.clone();
+            if self.sasl_account.is_empty() && !self.registered && reason.to_ascii_uppercase().contains("SASL") {
+                error.push_str(" - set a SASL account in the network's settings");
+            }
+        }
+        End::Lost { registered: self.registered, refused: self.sasl == Sasl::Refused, error }
+    }
+
+    /// Handles a message about logging in with SASL, while that is pending.  An error means to
+    /// disconnect: going on without being logged in could show the user's address, or lose their nick.
+    async fn on_sasl(&mut self, m: &Msg) -> io::Result<()> {
+        let text = m.params.last().map_or("", |s| s.as_str());
+        match m.command.as_str() {
+            "CAP" if m.param(1) == "ACK" && text.split_whitespace().any(|c| c == "sasl") => self.send("AUTHENTICATE PLAIN").await?,
+            // Networks also do this while their account service is down.
+            "CAP" if m.param(1) == "NAK" => return Err(io::Error::other("the server doesn't offer SASL now")),
+            "001" => return Err(io::Error::other("the server doesn't support SASL")),
+            "AUTHENTICATE" if m.param(0) == "+" => {
+                for line in sasl_plain(&self.sasl_account, &self.sasl_password) {
+                    self.send(&line).await?;
+                }
+            }
+            "903" | "907" => {
+                self.sasl = Sasl::No;
+                self.info(format!("Logged in to the account {} with SASL.", self.sasl_account));
+                self.send("CAP END").await?;
+            }
+            "902" | "904" | "905" | "906" => {
+                self.sasl = Sasl::Refused;
+                return Err(io::Error::other(format!("SASL login refused: {text}")));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn is_me(&self, nick: &str) -> bool {
@@ -374,6 +473,9 @@ impl<W: AsyncWrite + Unpin> Conn<W> {
 
     async fn on_message(&mut self, m: Msg) -> io::Result<()> {
         let net = self.net;
+        if self.sasl == Sasl::Pending {
+            self.on_sasl(&m).await?;
+        }
         match m.command.as_str() {
             "PING" => self.send(&format!("PONG :{}", m.param(0))).await?,
             "PONG" => {}
@@ -463,7 +565,12 @@ impl<W: AsyncWrite + Unpin> Conn<W> {
                 }
             }
             "INVITE" => self.info(format!("{} invites you to {}", m.nick(), m.param(1))),
-            "ERROR" => self.info(format!("Error: {}", m.param(0))),
+            "ERROR" => {
+                self.info(format!("Error: {}", m.param(0)));
+                self.server_error = Some(m.param(0).to_string()).filter(|e| !e.is_empty());
+            }
+            "903" | "907" => {} // on_sasl() told the user.
+            "900" | "901" => self.info(m.params.last().cloned().unwrap_or_default()),
             cmd if cmd.len() == 3 && cmd.bytes().all(|b| b.is_ascii_digit()) => {
                 // Other numerics: show the text after our own nick.
                 let text = m.params.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
@@ -564,5 +671,78 @@ mod tests {
     #[test]
     fn cleans_injection() {
         assert_eq!(clean("hi\r\nQUIT"), "hiQUIT");
+    }
+
+    #[test]
+    fn sasl_plain_lines() {
+        // The example in the IRCv3 specification.
+        assert_eq!(sasl_plain("jilles", "sesame"), ["AUTHENTICATE amlsbGVzAGppbGxlcwBzZXNhbWU="]);
+        let lens = |n: usize| sasl_plain("a", &"p".repeat(n)).iter().map(|l| l.len() - "AUTHENTICATE ".len()).collect::<Vec<_>>();
+        assert_eq!(lens(296), [400, 1], "exactly 400 is followed by a +");
+        assert_eq!(lens(297), [400, 4]);
+        assert_eq!(lens(293), [396]);
+    }
+
+    /// Runs a session with a server that answers each line it is sent that starts with one of the
+    /// given ones.  Returns how it ended, and what the server was sent.
+    async fn converse(account: &str, script: &[(&str, &str)]) -> (End, String) {
+        let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let uid = db::create_user(&c, "alice", "", false).unwrap();
+        let n = serde_json::from_value(serde_json::json!({
+            "name": "n", "nick": "me", "servers": [], "sasl_account": account, "sasl_password": "sesame",
+        }));
+        let net = db::create_network(&mut c, uid, &n.unwrap()).unwrap();
+        let cfg = db::get_network(&c, net).unwrap().unwrap();
+        let hub = crate::bouncer::Bouncer::new(db::Db::new(c), Default::default()).hub(uid).await.unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let serve = async {
+            let (rd, mut wr) = tokio::io::split(server);
+            let mut lines = BufReader::new(rd).lines();
+            let mut got = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                got += &format!("{line}\n");
+                for (_, answer) in script.iter().filter(|(start, _)| line.starts_with(start)) {
+                    if answer.is_empty() {
+                        return got;
+                    }
+                    let _ = wr.write_all(format!("{answer}\r\n").as_bytes()).await;
+                }
+            }
+            got
+        };
+        tokio::join!(talk(&hub, net, &cfg, client, &mut rx), serve)
+    }
+
+    #[tokio::test]
+    async fn sasl_login() {
+        const ACK: (&str, &str) = ("CAP REQ :sasl", ":srv CAP * ACK :sasl ");
+        const GO: (&str, &str) = ("AUTHENTICATE PLAIN", "AUTHENTICATE +");
+        let hello = "CAP REQ :sasl\nNICK me\nUSER me 0 * :me\n";
+        let auth = format!("{hello}AUTHENTICATE PLAIN\nAUTHENTICATE amlsbGVzAGppbGxlcwBzZXNhbWU=\n");
+        let ended = |end| match end {
+            End::Lost { registered, refused, error } => (registered, refused, error),
+            End::Quit => panic!("quit"),
+        };
+
+        let ok = [ACK, GO, ("AUTHENTICATE aml", ":srv 900 me me!me@h jilles :You are now logged in as jilles\r\n:srv 903 me :OK"), ("CAP END", ":srv 001 me :hi\r\nPING :x"), ("PONG", "")];
+        let (end, sent) = converse("jilles", &ok).await;
+        assert_eq!(sent, format!("{auth}CAP END\nPONG :x\n"));
+        assert_eq!(ended(end), (true, false, "connection closed by server".into()));
+
+        let (end, sent) = converse("jilles", &[ACK, GO, ("AUTHENTICATE aml", ":srv 904 me :SASL authentication failed")]).await;
+        assert_eq!(sent, auth, "doesn't go on without being logged in");
+        assert_eq!(ended(end), (false, true, "SASL login refused: SASL authentication failed".into()));
+
+        let (end, sent) = converse("jilles", &[("CAP REQ", ":srv CAP * NAK :sasl")]).await;
+        assert_eq!(sent, hello);
+        assert_eq!(ended(end), (false, false, "the server doesn't offer SASL now".into()));
+
+        let (end, _) = converse("jilles", &[("CAP REQ", ":srv 421 * CAP :Unknown command"), ("USER", ":srv 001 me :hi")]).await;
+        assert_eq!(ended(end), (false, false, "the server doesn't support SASL".into()));
+
+        let (end, sent) = converse("", &[("USER", "ERROR :Closing Link: (SASL access only)"), ("USER", "")]).await;
+        assert_eq!(sent, "NICK me\nUSER me 0 * :me\n", "SASL isn't used without an account");
+        assert_eq!(ended(end), (false, false, "Closing Link: (SASL access only) - set a SASL account in the network's settings".into()));
     }
 }

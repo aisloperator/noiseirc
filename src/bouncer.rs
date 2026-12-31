@@ -924,6 +924,7 @@ mod tests {
             db::create_session(&c, &format!("{name}-token-hash"), uid).unwrap();
             let n: db::NetworkInput = serde_json::from_value(json!({
                 "name": format!("{name}-net"), "nick": name, "password": format!("{name}-irc-secret"),
+                "sasl_account": format!("{name}-account"), "sasl_password": format!("{name}-sasl-secret"),
                 "servers": [{ "host": "irc.example.com", "port": 6697 }],
             }))
             .unwrap();
@@ -939,7 +940,7 @@ mod tests {
             hub.emit(*net, EventKind::Message { target: "bob".into(), from: "bob".into(), text: format!("text-{i}\u{1b}"), kind: MsgKind::Privmsg, own: false });
         }
         let dump = b.debug_dump(&user, "alice-token-hash".into()).await.unwrap();
-        for s in ["\"alice\"", "alice-net", "#alice-chan", "irc.example.com", "text-0\\u001b", "<- this one", "key: set (not shown)", "(not received) message"] {
+        for s in ["\"alice\"", "alice-net", "alice-account", "#alice-chan", "irc.example.com", "text-0\\u001b", "<- this one", "key: set (not shown)", "(not received) message"] {
             assert!(dump.contains(s), "{s} should be in: {dump}");
         }
         for s in ["mallory", "text-1", "secret", "hash"] {
@@ -957,6 +958,9 @@ mod tests {
             realname: "r".into(),
             password: String::new(),
             has_password: false,
+            sasl_account: String::new(),
+            sasl_password: String::new(),
+            has_sasl_password: false,
             connected: false,
             cleared_at: 0,
             servers: vec![],
