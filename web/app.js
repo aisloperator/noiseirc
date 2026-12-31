@@ -5,7 +5,7 @@
 // The server version in which the app last changed.  Set this to the next release's version when
 // changing any of the app's files (everything in web/ except the greeting page).  The server reads
 // it from here, and tells apps that are still running another version.
-const CLIENT_VERSION = '0.7.0';
+const CLIENT_VERSION = '0.8.0';
 
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
