@@ -80,6 +80,11 @@ CREATE TABLE certificates (
 r#"
 ALTER TABLE channels ADD COLUMN opened_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE queries ADD COLUMN opened_at INTEGER NOT NULL DEFAULT 0;
+"#,
+// When the network's own tab was last cleared, in milliseconds; 0 if never.  For other tabs,
+// clearing sets opened_at.
+r#"
+ALTER TABLE networks ADD COLUMN cleared_at INTEGER NOT NULL DEFAULT 0;
 "#];
 
 /// Sessions unused for this long are deleted at startup.
@@ -431,6 +436,9 @@ pub struct Network {
     pub has_password: bool,
     /// Whether the user wants this network connected (it is reconnected at server startup).
     pub connected: bool,
+    /// When the network's own tab was last cleared; 0 if never.
+    #[serde(skip)]
+    pub cleared_at: i64,
     pub servers: Vec<Server>,
 }
 
@@ -459,7 +467,7 @@ fn load_servers(c: &Connection, network_id: i64) -> rusqlite::Result<Vec<Server>
     .collect()
 }
 
-const NETWORK_COLS: &str = "id, user_id, name, nick, username, realname, password, connected";
+const NETWORK_COLS: &str = "id, user_id, name, nick, username, realname, password, connected, cleared_at";
 
 fn row_network(r: &rusqlite::Row) -> rusqlite::Result<Network> {
     let password: String = r.get(6)?;
@@ -473,6 +481,7 @@ fn row_network(r: &rusqlite::Row) -> rusqlite::Result<Network> {
         has_password: !password.is_empty(),
         password,
         connected: r.get(7)?,
+        cleared_at: r.get(8)?,
         servers: Vec::new(),
     })
 }
@@ -592,6 +601,21 @@ pub fn remove_channel(c: &Connection, network_id: i64, name: &str) -> rusqlite::
         "DELETE FROM channels WHERE network_id = ?1 AND name = ?2",
         params![network_id, name],
     )?;
+    Ok(())
+}
+
+/// Records that a tab was cleared.  An empty `target` means the network's own tab.
+pub fn set_tab_cleared(c: &Connection, network_id: i64, target: &str, at: i64) -> rusqlite::Result<()> {
+    if target.is_empty() {
+        c.execute("UPDATE networks SET cleared_at = max(cleared_at, ?2) WHERE id = ?1", params![network_id, at])?;
+        return Ok(());
+    }
+    for sql in [
+        "UPDATE channels SET opened_at = max(opened_at, ?3) WHERE network_id = ?1 AND name = ?2",
+        "UPDATE queries SET opened_at = max(opened_at, ?3) WHERE network_id = ?1 AND nick = ?2",
+    ] {
+        c.execute(sql, params![network_id, target, at])?;
+    }
     Ok(())
 }
 

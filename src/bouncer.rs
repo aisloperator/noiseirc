@@ -93,6 +93,8 @@ pub enum EventKind {
     Info { text: String, target: String },
     QueryOpen { nick: String },
     QueryClose { nick: String },
+    /// The user cleared a tab.  An empty `target` means the network's own tab.
+    Clear { target: String },
     NetworkUpdated { name: String },
     NetworkRemoved {},
 }
@@ -141,8 +143,9 @@ pub struct NetState {
     pub saved: Vec<String>,
     /// Open private chats (mirrors the database).
     pub queries: Vec<String>,
-    /// When each channel's or private chat's tab was opened, by lowercase target (mirrors the
-    /// database).  An app deletes what it has from before then, which was in an earlier tab.
+    /// When each channel's or private chat's tab was opened or last cleared, by lowercase target
+    /// (mirrors the database).  The network's own tab, with an empty target, is only here if it was
+    /// cleared.  An app deletes what it has from before then.
     opened: HashMap<String, i64>,
     task: Option<(u64, mpsc::UnboundedSender<NetCmd>)>,
 }
@@ -267,6 +270,9 @@ fn apply(net: &mut NetState, kind: &mut EventKind) {
             remove_ci(&mut net.queries, nick);
             net.opened.remove(&lower(nick));
         }
+        EventKind::Clear { target } => {
+            net.opened.insert(lower(target), now_ms());
+        }
         EventKind::NetworkUpdated { name } => net.name = name.clone(),
         _ => {}
     }
@@ -276,16 +282,18 @@ fn apply(net: &mut NetState, kind: &mut EventKind) {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Group {
     net: i64,
-    /// The tab's target in lowercase; empty for the network's own tab.
-    tab: String,
+    /// The tab's target in lowercase; empty for the network's own tab.  `None` for events that can
+    /// be about several tabs, which stay when one of those is closed or cleared.
+    tab: Option<String>,
     message: bool,
 }
 
-/// The tab that an event closes, if any.
-fn closes(kind: &EventKind) -> Option<&str> {
+/// The tab that an event closes or clears, if any.
+fn empties(kind: &EventKind) -> Option<&str> {
     match kind {
         EventKind::Part { channel, own: true, .. } => Some(channel),
         EventKind::QueryClose { nick } => Some(nick),
+        EventKind::Clear { target } => Some(target),
         _ => None,
     }
 }
@@ -293,7 +301,7 @@ fn closes(kind: &EventKind) -> Option<&str> {
 /// The group to buffer an event in.  `None` for events that only change the live state, which an app
 /// gets whole when it connects.
 fn group(net: i64, kind: &EventKind) -> Option<Group> {
-    if closes(kind).is_some() {
+    if empties(kind).is_some() {
         return None;
     }
     let (tab, message) = match kind {
@@ -303,16 +311,17 @@ fn group(net: i64, kind: &EventKind) -> Option<Group> {
         | EventKind::Part { channel, .. }
         | EventKind::Kick { channel, .. }
         | EventKind::Topic { channel, .. } => (lower(channel), false),
-        // These can be about several channels.
-        EventKind::Quit { .. } | EventKind::Nick { .. } => (String::new(), false),
+        EventKind::Nick { own: true, .. } => (String::new(), false),
+        EventKind::Quit { .. } | EventKind::Nick { .. } => return Some(Group { net, tab: None, message: false }),
         EventKind::Names { .. }
         | EventKind::Status { .. }
         | EventKind::QueryOpen { .. }
         | EventKind::QueryClose { .. }
+        | EventKind::Clear { .. }
         | EventKind::NetworkUpdated { .. }
         | EventKind::NetworkRemoved {} => return None,
     };
-    Some(Group { net, tab, message })
+    Some(Group { net, tab: Some(tab), message })
 }
 
 struct Stored {
@@ -358,7 +367,7 @@ impl Inner {
         self.next_seq += 1;
         let json = serde_json::to_string(&EventOut { seq, ts: now, net, kind }).unwrap_or_default();
         let ev = Arc::new(Ev { seq, json: json.into() });
-        if let Some(target) = closes(kind) {
+        if let Some(target) = empties(kind) {
             self.forget_tab(net, &lower(target));
         }
         // A removed network can still have some last events, which aren't worth keeping.
@@ -384,8 +393,8 @@ impl Inner {
                 self.groups.remove(&group);
             }
         }
-        if group.message {
-            let last = self.deleted.entry((group.net, group.tab)).or_insert((seq, ts));
+        if let Group { net, tab: Some(tab), message: true } = group {
+            let last = self.deleted.entry((net, tab)).or_insert((seq, ts));
             *last = (*last).max((seq, ts));
         }
     }
@@ -428,10 +437,10 @@ impl Inner {
         });
     }
 
-    /// Deletes everything buffered for a closed tab, given its lowercase target.
+    /// Deletes everything buffered for a closed or cleared tab, given its lowercase target.
     fn forget_tab(&mut self, net: i64, tab: &str) {
         for message in [true, false] {
-            let group = Group { net, tab: tab.to_string(), message };
+            let group = Group { net, tab: Some(tab.to_string()), message };
             for seq in self.groups.get(&group).cloned().unwrap_or_default() {
                 self.delete(seq);
             }
@@ -624,6 +633,21 @@ impl UserHub {
         self.emit(net, EventKind::QueryClose { nick: nick.to_string() });
     }
 
+    /// Deletes a tab's messages, here and in all of the user's apps.  Those that aren't connected do
+    /// it when they next are, because of the time in [`NetState::opened`].
+    async fn clear_tab(&self, net: i64, target: &str) -> Result<(), String> {
+        if !target.is_empty() && !self.lock().nets.get(&net).is_some_and(|n| has_tab(n, target)) {
+            return Err("No such tab".into());
+        }
+        self.emit(net, EventKind::Clear { target: target.to_string() });
+        let at = self.lock().nets.get(&net).and_then(|n| n.opened.get(&lower(target)).copied());
+        let (Some(at), t) = (at, target.to_string()) else { return Ok(()) };
+        self.db.call(move |c| db::set_tab_cleared(c, net, &t, at)).await.map_err(|e| {
+            crate::log!("saving that a tab was cleared: {e}");
+            "Could not save that the tab was cleared, so it might not be cleared on your other devices".into()
+        })
+    }
+
     /// Forgets a saved channel while disconnected (when connected, parting does this).
     async fn forget_channel(&self, net: i64, channel: &str) {
         let ch = channel.to_string();
@@ -701,6 +725,9 @@ impl Bouncer {
                 let mut out = Vec::new();
                 for n in db::list_networks(c, user_id)? {
                     let mut opened = HashMap::new();
+                    if n.cleared_at > 0 {
+                        opened.insert(String::new(), n.cleared_at);
+                    }
                     let mut tab = |target: String, at| {
                         opened.insert(lower(&target), at);
                         target
@@ -834,6 +861,12 @@ impl Bouncer {
                     Ok(())
                 }
             }
+            "clear" | "c" => {
+                if !rest.is_empty() {
+                    return Err("Use /clear by itself, in the tab to clear".into());
+                }
+                hub.clear_tab(net, target).await
+            }
             "me" => hub.send(net, NetCmd::Privmsg { target: need_target()?, text: rest.to_string(), kind: MsgKind::Action }),
             "msg" | "m" | "notice" => {
                 let to = args.next().ok_or("Usage: /msg nick message")?.to_string();
@@ -925,6 +958,7 @@ mod tests {
             password: String::new(),
             has_password: false,
             connected: false,
+            cleared_at: 0,
             servers: vec![],
         };
         net_state(&n, vec![], vec![])
@@ -1049,6 +1083,51 @@ mod tests {
         assert_eq!(seqs(&i), [3]);
         i.push(1, &msg("#a"), 0);
         assert_eq!(seqs(&i), [3, 8], "a tab opened again starts empty");
+    }
+
+    #[test]
+    fn clearing_a_tab_deletes_its_events() {
+        let clear = |t: &str| EventKind::Clear { target: t.into() };
+        let nick = |own| EventKind::Nick { old: "x".into(), new: "y".into(), own, channels: vec!["#a".into()] };
+        let mut i = inner(Limits { tab_max_messages: 1, ..Limits::default() });
+        i.push(1, &msg("#a"), 0);
+        i.push(1, &msg("#a"), 0);
+        i.push(1, &msg("#b"), 0);
+        i.push(1, &msg(""), 0);
+        i.push(1, &EventKind::Info { text: "x".into(), target: "#a".into() }, 0);
+        i.push(1, &nick(true), 0);
+        i.push(1, &nick(false), 0);
+        assert_eq!(seqs(&i), [2, 3, 4, 5, 6, 7]);
+        i.push(1, &clear("#A"), 0);
+        assert_eq!(seqs(&i), [3, 4, 6, 7]);
+        assert!(i.missed(0).is_empty(), "nothing was missed in a cleared tab");
+        i.push(1, &clear(""), 0);
+        assert_eq!(seqs(&i), [3, 7], "what other tabs also show stays");
+        i.push(1, &msg("#a"), 0);
+        assert_eq!(seqs(&i), [3, 7, 10]);
+    }
+
+    #[tokio::test]
+    async fn clearing_is_remembered_after_a_restart() {
+        let mut c = db::open(std::path::Path::new(":memory:")).unwrap();
+        let uid = db::create_user(&c, "alice", "", false).unwrap();
+        let n = serde_json::from_value(json!({ "name": "n", "nick": "alice", "servers": [] })).unwrap();
+        let net = db::create_network(&mut c, uid, &n).unwrap();
+        db::add_channel(&c, net, "#A", "").unwrap();
+        db::add_query(&c, net, "Bob").unwrap();
+        c.execute_batch("UPDATE channels SET opened_at = 5; UPDATE queries SET opened_at = 5;").unwrap();
+        let db = Db::new(c);
+        let b = Bouncer::new(db.clone(), Limits::default());
+        let hub = b.hub(uid).await.unwrap();
+        for bad in [("#none", "/clear"), ("#a", "/clear #b")] {
+            assert!(b.input(&hub, net, bad.0, bad.1).await.is_err());
+        }
+        b.input(&hub, net, "#a", "/clear").await.unwrap();
+        b.input(&hub, net, "", "/C").await.unwrap();
+        let opened = hub.lock().nets[&net].opened.clone();
+        assert!(opened["#a"] > 5 && opened[""] > 5 && opened["bob"] == 5, "{opened:?}");
+        let restarted = Bouncer::new(db, Limits::default()).hub(uid).await.unwrap();
+        assert_eq!(restarted.lock().nets[&net].opened, opened);
     }
 
     #[test]

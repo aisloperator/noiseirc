@@ -5,7 +5,7 @@
 // The server version in which the app last changed.  Set this to the next release's version when
 // changing any of the app's files (everything in web/ except the greeting page).  The server reads
 // it from here, and tells apps that are still running another version.
-const CLIENT_VERSION = '0.6.0';
+const CLIENT_VERSION = '0.7.0';
 
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
@@ -246,6 +246,11 @@ function closeTab(t) {
   send({ type: 'input', net: t.net, target: t.target, text: '/close' });
 }
 
+/** Has the server clear the tab.  It then tells all of the user's apps, including this one. */
+function clearTab(t) {
+  if (!send({ type: 'input', net: t.net, target: t.target, text: '/clear' })) alert('Not connected to the server.');
+}
+
 // ---------------------------------------------------------------------------------------------
 // Server events
 
@@ -260,7 +265,7 @@ function forgetClosedTabs() {
   for (const o of [S.logs, S.unread]) for (const k of Object.keys(o)) if (!open.has(k)) delete o[k];
 }
 
-/** Deletes the lines from before each tab was opened: it was closed and opened again since then. */
+/** Deletes the lines from before each tab was last cleared, or was closed and opened again. */
 function forgetEarlierTabs() {
   for (const net of Object.values(S.nets)) {
     for (const [target, at] of Object.entries(net.opened)) {
@@ -292,7 +297,7 @@ function onEvent(ev) {
   if (live) S.liveSeq = ev.seq;
   const net = S.nets[ev.net];
   const me = net ? net.nick : '';
-  // A replayed event about several channels can be from before one of their tabs was opened.
+  // A replayed event about several channels can be from before one of their tabs was opened or cleared.
   const inTab = target => live || !(ev.ts < net?.opened[lower(target)]);
   switch (ev.type) {
     case 'message': {
@@ -363,6 +368,16 @@ function onEvent(ev) {
       break;
     case 'query_close':
       if (live && net) { net.queries = net.queries.filter(q => lower(q) !== lower(ev.nick)); forgetClosedTabs(); }
+      break;
+    case 'clear':
+      if (live) {
+        const key = tabKey(ev.net, ev.target);
+        delete S.logs[key];
+        delete S.unread[key];
+        if (net) net.opened[lower(ev.target)] = ev.ts;
+        if (activeTab()?.key === key) renderMessages();
+        saveNow();
+      }
       break;
     case 'network_updated':
       if (live) {
@@ -656,10 +671,15 @@ function showLogin() {
 
 function renderMenu() {
   const nets = Object.values(S.nets).sort((a, b) => a.id - b.id);
+  const tab = activeTab();
   const statusText = n => n.status === 'connected' ? `connected as ${n.nick}` : n.status;
   openPanel([
     h('h2', {}, 'NoiseIRC'),
     h('div', { class: 'row' }, h('div', { class: 'grow' }, S.user ? S.user.username : '', h('small', {}, S.online ? 'Connected to server' : 'Offline — reconnecting…'))),
+    tab ? [
+      h('h3', {}, `Tab: ${tab.label}`),
+      h('button', { class: 'btn wide', title: 'Delete this tab’s messages, on all your devices', onclick: () => { closePanel(); clearTab(tab); } }, 'Clear'),
+    ] : null,
     h('h3', {}, 'Networks'),
     nets.map(n => h('div', { class: 'row' },
       h('div', { class: 'grow' }, n.name, h('small', {}, statusText(n))),

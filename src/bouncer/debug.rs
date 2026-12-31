@@ -84,16 +84,17 @@ impl Bouncer {
             line!(o, "  nick {:?}, username {:?}, real name {:?}", n.nick, n.username, n.realname);
             line!(o, "  password: {}", secret(n.has_password));
             line!(o, "  stay connected: {}", yes(n.connected));
+            line!(o, "  network's tab cleared: {}", if n.cleared_at == 0 { "never".into() } else { time(n.cleared_at) });
             for s in &n.servers {
                 line!(o, "  server {}: {} port {}, TLS: {}", s.id, s.host, s.port, yes(s.tls));
             }
             line!(o, "  channels: {}", channels.len());
             for (name, key, at) in channels {
-                line!(o, "    {name:?}, tab opened {}, key: {}", opened(*at), secret(!key.is_empty()));
+                line!(o, "    {name:?}, tab opened or cleared {}, key: {}", opened(*at), secret(!key.is_empty()));
             }
             line!(o, "  private chats: {}", queries.len());
             for (nick, at) in queries {
-                line!(o, "    {nick:?}, tab opened {}", opened(*at));
+                line!(o, "    {nick:?}, tab opened or cleared {}", opened(*at));
             }
         }
         hub.debug_dump(o);
@@ -121,7 +122,7 @@ impl UserHub {
                 line!(o, "      {} members: {}", c.members.len(), c.members.join(" "));
             }
             line!(o, "  private chats: {:?}", n.queries);
-            line!(o, "  tabs opened:");
+            line!(o, "  tabs opened or last cleared:");
             for (tab, at) in n.opened.iter().collect::<BTreeMap<_, _>>() {
                 line!(o, "    {tab:?}: {}", opened(*at));
             }
@@ -141,7 +142,7 @@ impl UserHub {
         for ((net, tab), (seq, ts)) in g.deleted.iter().collect::<BTreeMap<_, _>>() {
             line!(o, "  network {net}, tab {tab:?}: the last one was #{seq}, from {}", time(*ts));
         }
-        let mut groups: BTreeMap<(i64, String, bool), Vec<(u64, i64, Arc<Ev>)>> = BTreeMap::new();
+        let mut groups: BTreeMap<(i64, Option<String>, bool), Vec<(u64, i64, Arc<Ev>)>> = BTreeMap::new();
         for (seq, s) in &g.buffer {
             let key = (s.group.net, s.group.tab.clone(), !s.group.message);
             groups.entry(key).or_default().push((*seq, s.ts, s.ev.clone()));
@@ -150,7 +151,11 @@ impl UserHub {
         drop(g); // The rest can take a while.
 
         for ((net, tab, other), events) in groups {
-            let tab = if tab.is_empty() { "the network's tab".into() } else { format!("tab {tab:?}") };
+            let tab = match tab.as_deref() {
+                None => "about several tabs".into(),
+                Some("") => "the network's tab".into(),
+                Some(tab) => format!("tab {tab:?}"),
+            };
             line!(o, "\nNetwork {net}, {tab}, {}: {}", if other { "other events" } else { "messages" }, events.len());
             for (seq, ts, ev) in events {
                 let received = if seq <= seen { "received" } else { "not received" };
