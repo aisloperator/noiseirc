@@ -5,7 +5,7 @@
 // The server version in which the app last changed.  Set this to the next release's version when
 // changing any of the app's files (everything in web/ except the greeting page).  The server reads
 // it from here, and tells apps that are still running another version.
-const CLIENT_VERSION = '0.8.0';
+const CLIENT_VERSION = '0.9.0';
 
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
@@ -798,12 +798,21 @@ async function showUsers() {
   const name = h('input', { class: 'field', autocapitalize: 'none', required: true });
   const pass = h('input', { class: 'field', type: 'password', autocomplete: 'new-password', required: true, minlength: '8' });
   const admin = h('input', { type: 'checkbox' });
-  const act = async (fn) => { try { await fn(); showUsers(); } catch (err) { showError(error, err); } };
+  const act = async (fn) => { try { await fn(); if (S.user.is_admin) showUsers(); else renderMenu(); } catch (err) { showError(error, err); } };
+  const setAdmin = async (u, on) => {
+    const self = u.id === S.user.id;
+    if (!on && !confirm(`Remove administrator privileges from ${self ? 'your own account' : u.username}?\n\n`
+      + 'WARNING: If there is no other administrator who can log in, this locks everyone out of administering this server: '
+      + 'managing users, and changing server settings.  Only someone with access to the server itself can undo that, '
+      + 'with the command: noiseirc --make-admin USERNAME')) return;
+    await api('PUT', `users/${u.id}`, { is_admin: on });
+    if (self) { S.user.is_admin = on; store.set('user', S.user); }
+  };
   openPanel([
     h('h2', {}, 'Users'),
-    users.map(u => h('div', { class: 'row' },
+    users.map(u => h('div', { class: 'row user' },
       h('div', { class: 'grow' }, u.username, h('small', {}, u.is_admin ? 'administrator' : 'user')),
-      h('button', { class: 'btn', onclick: () => act(() => api('PUT', `users/${u.id}`, { is_admin: !u.is_admin })) }, u.is_admin ? 'Make user' : 'Make admin'),
+      h('button', { class: 'btn', onclick: () => act(() => setAdmin(u, !u.is_admin)) }, u.is_admin ? 'Remove admin' : 'Make admin'),
       h('button', {
         class: 'btn', onclick: () => {
           const p = prompt(`New password for ${u.username}:`);

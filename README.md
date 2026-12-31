@@ -77,6 +77,22 @@ To try things out without using up Let's Encrypt's rate limits, use its staging 
 
 To use certificate files from elsewhere instead, pass `--cert` and `--key`, and restart the server when they are renewed.  File paths configured with earlier versions keep working until a domain name or IP address is configured.
 
+### If no administrator can log in
+
+Administrators can remove administrator privileges, also their own, in the app under ☰ → **Users**.  The app doesn't let the last administrator do that, but it can't know whether the others can still log in.  To give the privileges to an existing user, run this on the server:
+
+```sh
+noiseirc --make-admin USERNAME
+```
+
+With the Debian package, run it as the server's user, and say where the database is:
+
+```sh
+sudo runuser -u noiseirc -- noiseirc --make-admin USERNAME --db /var/lib/noiseirc/noiseirc.sqlite
+```
+
+It changes the database directly, and works while the server is running, without a restart.  The user's password stays the same.  To reset a forgotten password, or create a new administrator, use `noiseirc --config`, or `sudo dpkg-reconfigure noiseirc` with the Debian package.
+
 ### systemd
 
 The Debian package includes a unit like this one.  The server never runs as root: `AmbientCapabilities` lets it listen on port 443 as the `noiseirc` user, and the two lines after that keep it from getting any other privilege.
@@ -108,11 +124,14 @@ The `noiseirc` user must own the database file and be able to write to its direc
 noiseirc [--db PATH] [--listen ADDR] [--cert PEM --key PEM]
          [--acme-directory URL] [--acme-ca PEM]
 noiseirc --config [--db PATH]
+noiseirc --make-admin USERNAME [--db PATH]
 noiseirc --config-batch --db PATH
 noiseirc --config-names --db PATH
 ```
 
 `--listen` defaults to `[::]:443` (falling back to `0.0.0.0:443` without IPv6).  Other ports are for development only, for example `--listen 127.0.0.1:8443`.
+
+`--make-admin` is described under **If no administrator can log in**.
 
 `--config-batch` and `--config-names` are for the Debian package's scripts, in `packaging/debian/`: the first reads the answers to `--config` from standard input, and the second prints the configured names.
 

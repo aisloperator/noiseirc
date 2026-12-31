@@ -65,6 +65,7 @@ struct Args {
     config: bool,
     config_batch: bool,
     config_names: bool,
+    make_admin: Option<String>,
     db: Option<PathBuf>,
     listen: Option<String>,
     cert: Option<PathBuf>,
@@ -82,6 +83,10 @@ Usage: noiseirc [OPTIONS]
                        as lines of username=, password=, names= and agree=true
                        (to Let's Encrypt's Subscriber Agreement); needs --db
       --config-names   Print the configured domain names; needs --db
+      --make-admin USERNAME
+                       Make an existing user an administrator, then exit, for
+                       when no administrator can log in (to also reset the
+                       password, use --config); the server can be running
       --db PATH        SQLite database file (default: noiseirc.sqlite next to
                        the executable, else in the user data directory)
       --cert PATH      TLS certificate chain PEM file, instead of using
@@ -115,6 +120,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "-c" | "--config" => args.config = true,
             "--config-batch" => args.config_batch = true,
             "--config-names" => args.config_names = true,
+            "--make-admin" => args.make_admin = Some(value("--make-admin")?),
             "--db" => args.db = Some(value("--db")?.into()),
             "--cert" => args.cert = Some(value("--cert")?.into()),
             "--key" => args.key = Some(value("--key")?.into()),
@@ -162,6 +168,9 @@ fn run(args: Args) -> Result<()> {
         Some(p) => p,
         None => config::find_existing_db()?,
     };
+    if let Some(username) = args.make_admin {
+        return config::make_admin(&db_path, &username);
+    }
     let conn = db::open(&db_path)?;
     if db::user_count(&conn)? == 0 {
         return Err(format!(

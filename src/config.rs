@@ -294,6 +294,27 @@ pub fn batch(path: &Path) -> crate::Result<()> {
     Ok(())
 }
 
+/// `noiseirc --make-admin`: gives an existing user administrator privileges.
+pub fn make_admin(path: &Path, username: &str) -> crate::Result<()> {
+    // Opening it would create it.
+    if !path.is_file() {
+        return Err(format!("there is no database {}", path.display()).into());
+    }
+    let c = db::open(path)?;
+    let Some((user, _)) = db::user_login(&c, username)? else {
+        let names: Vec<String> = db::list_users(&c)?.into_iter().map(|u| u.username).collect();
+        return Err(format!("there is no user {username:?} in {}; the users are: {}", path.display(), names.join(", ")).into());
+    };
+    if user.is_admin {
+        println!("{} is already an administrator in {}.", user.username, path.display());
+        return Ok(());
+    }
+    db::update_user(&c, user.id, None, None, Some(true))?;
+    println!("{} is now an administrator in {}.", user.username, path.display());
+    println!("If the app is open, close it and open it again to see the administrator's menu items.");
+    Ok(())
+}
+
 /// `noiseirc --config-names`: prints the configured names, if any, for the Debian package.
 pub fn print_names(path: &Path) -> crate::Result<()> {
     if path.is_file() {
@@ -307,6 +328,27 @@ pub fn print_names(path: &Path) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makes_an_existing_user_an_administrator() {
+        let path = std::env::temp_dir().join(format!("noiseirc-test-{}.sqlite", auth::hex(&auth::random_bytes::<8>())));
+        assert!(make_admin(&path, "bob").is_err());
+        assert!(!path.exists(), "a mistyped path doesn't create a database");
+        let c = db::open(&path).unwrap();
+        let id = db::create_user(&c, "Bob", "hash", false).unwrap();
+        db::create_user(&c, "carol", "hash", false).unwrap();
+        db::create_session(&c, "token", id).unwrap();
+        let results = [make_admin(&path, "alice").is_err(), make_admin(&path, "bob").is_ok(), make_admin(&path, "bob").is_ok()];
+        let admins: Vec<bool> = db::list_users(&c).unwrap().iter().map(|u| u.is_admin).collect();
+        let login = db::user_login(&c, "Bob").unwrap().unwrap().1;
+        let session = db::session_user(&c, "token").unwrap();
+        drop(c);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(results, [true; 3]);
+        assert_eq!(admins, [true, false]);
+        assert_eq!(login, "hash", "the password stays");
+        assert!(session.is_some_and(|u| u.is_admin), "and so do sessions");
+    }
 
     #[test]
     fn batch_input() {
