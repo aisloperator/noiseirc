@@ -5,7 +5,7 @@
 // The server version in which the app last changed.  Set this to the next release's version when
 // changing any of the app's files (everything in web/ except the greeting page).  The server reads
 // it from here, and tells apps that are still running another version.
-const CLIENT_VERSION = '0.5.0';
+const CLIENT_VERSION = '0.6.0';
 
 const MAX_LINES = 1000;      // per tab, in memory
 const SAVED_LINES = 200;     // per tab, kept in localStorage for offline viewing
@@ -666,6 +666,15 @@ function renderMenu() {
       h('button', { class: 'btn', onclick: () => toggleNetwork(n) }, n.status === 'disconnected' ? 'Connect' : 'Disconnect'),
       h('button', { class: 'btn', onclick: () => editNetwork(n.id) }, 'Edit'))),
     h('button', { class: 'btn wide', onclick: () => editNetwork(null) }, '+ Add network'),
+    h('h3', {}, 'Theme'),
+    h('div', { class: 'choices', role: 'group', 'aria-label': 'Theme' }, Object.entries(theme.CHOICES).map(([k, name]) =>
+      h('button', {
+        'aria-pressed': String(theme.choice === k),
+        onclick: e => {
+          theme.set(k);
+          for (const b of e.target.parentElement.children) b.setAttribute('aria-pressed', String(b === e.target));
+        },
+      }, name))),
     h('h3', {}, 'Account'),
     S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showUsers }, 'Users') : null,
     S.user && S.user.is_admin ? h('button', { class: 'btn wide', onclick: showSettings }, 'Server settings') : null,

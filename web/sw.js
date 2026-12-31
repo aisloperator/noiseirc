@@ -2,7 +2,7 @@
 // Network first (so updates show up), falling back to the cache when offline or slow.
 'use strict';
 const CACHE = 'noiseirc-v1';
-const SHELL = ['/app', '/app/app.css', '/app/app.js', '/manifest.webmanifest',
+const SHELL = ['/app', '/app/app.css', '/app/app.js', '/app/theme.js', '/manifest.webmanifest',
   '/icons/icon.svg', '/icons/icon-192.png', '/icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {

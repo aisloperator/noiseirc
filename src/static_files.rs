@@ -23,6 +23,7 @@ const FILES: &[File] = &[
     file!(&["/app", "/app/"], HTML, "app.html"),
     file!(&["/app/app.css"], "text/css; charset=utf-8", "app.css"),
     file!(&["/app/app.js"], "text/javascript; charset=utf-8", "app.js"),
+    file!(&["/app/theme.js"], "text/javascript; charset=utf-8", "theme.js"),
     file!(&["/sw.js"], "text/javascript; charset=utf-8", "sw.js"),
     file!(&["/manifest.webmanifest"], "application/manifest+json", "manifest.webmanifest"),
     file!(&["/icons/icon.svg", "/favicon.svg"], "image/svg+xml", "icons/icon.svg"),

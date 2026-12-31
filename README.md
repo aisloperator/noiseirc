@@ -124,6 +124,8 @@ Commands typed in the message field: `/join #channel [key]`, `/part [#channel] [
 
 When the server has a newer version of the app than the one that is running, a bar at the top says so.  Tap **Update** to load the new version; what you were typing is kept.
 
+The app has a light and a dark theme.  Choose one under ☰ → **Theme**, or leave it on **Auto** (the default) to follow the phone's or computer's own setting; if the browser doesn't tell the app what that is, Auto is light.  The choice is kept on each device separately, and logging out doesn't change it.
+
 ## How long the server keeps messages
 
 The server is only a temporary buffer for messages, in RAM and never on disk.  Every hour, it deletes the messages that:
