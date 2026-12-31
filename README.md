@@ -6,6 +6,12 @@ Created by [AI Sloperator](https://www.aisloperator.com/) with Claude Code.
 
 Portions Copyright.  No license is given.
 
+<p>
+  <img src="web/icons/icon.svg" alt="NoiseIRC icon" width="200" align="top">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="screenshot-phone.png" alt="NoiseIRC on a phone, in a channel, with the dark theme" height="400" align="top">
+</p>
+
 ## What it is
 
 - **One Rust binary** (`noiseirc`) that:
