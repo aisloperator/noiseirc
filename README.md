@@ -1,6 +1,6 @@
 # NoiseIRC
 
-A mobile-first IRC web app that works offline, plus the server that stays connected to one or more IRC networks at a time for it, like an IRC bouncer.  It seamlessly syncs messages across all of a user's mobile and desktop devices, despite power saving and network interruptions.  The server is designed to run on a very modest server or VPS, including AWS EC2 nano instances, and tries to be privacy-friendly and easy to deploy.
+A mobile-first IRC web app that works offline, plus the server that stays connected to one or more IRC networks at a time for it, like an IRC bouncer.  It seamlessly syncs messages across all of a user's mobile and desktop devices, despite power saving and network interruptions.  The server is designed to run on a very modest server or VPS, including AWS EC2 nano instances, and tries to be privacy-friendly and easy to deploy.  It automatically gets and renews its own TLS certificate from Let's Encrypt.
 
 Created by [AI Sloperator](https://www.aisloperator.com/) with Claude Code.
 
